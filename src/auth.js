@@ -61,12 +61,13 @@ async function signIn(coda, action, choices) {
     throw coda.sources.error('invalid-argument', '请核对服务器地址和 HTTP 授权。');
   const s = await identify(coda, address, choice?.serverId);
   s.video = action.audioOnly ? 'audio' : 'auto';
+  let user;
   if (choice) {
     s.connectId = choice.connectId;
     s.accessKey = choice.accessKey;
     s.deviceId = device(coda, s.base, 'connect:' + s.connectId);
     Object.assign(s, await exchange(coda, s));
-    const user = await request(coda, s.base + '/Users/' + s.uid, embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
+    user = await request(coda, s.base + '/Users/' + s.uid, embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
     requireAccount(coda, identifier(user.Id) === s.uid);
     s.name = label(user.Name) || 'Emby Connect';
   } else {
@@ -75,13 +76,18 @@ async function signIn(coda, action, choices) {
     const result = await request(coda, s.base + '/Users/AuthenticateByName', embyHeaders(coda, s.deviceId), {
       method: 'POST', json: { Username: name, Pw: action.password }
     });
-    s.uid = identifier(result.User?.Id);
+    user = result.User;
+    s.uid = identifier(user?.Id);
     s.accessToken = token(result.AccessToken);
     requireAccount(coda, s.uid && s.accessToken && (!result.ServerId || result.ServerId === s.serverId));
-    s.name = label(result.User.Name) || name;
+    s.name = label(user.Name) || name;
+    if (s.video === 'audio' && !user.Policy) {
+      user = await request(coda, s.base + '/Users/' + s.uid, embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
+      requireAccount(coda, identifier(user.Id) === s.uid);
+    }
   }
   s.userid = scope(coda, s);
-  return s;
+  return { s, askVideo: s.video === 'audio' && user.Policy?.EnableAudioPlaybackTranscoding === false };
 }
 
 function readAccount(coda, s) {
@@ -149,10 +155,10 @@ export function accounts(coda) {
     const session = active;
     try {
       const s = await current();
-      const get = async (path, values) => {
+      const get = async (path, values, timeout = 12000) => {
         check(session);
         const data = await request(coda, s.base + path + query(values || {}),
-          embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
+          embyHeaders(coda, s.deviceId, s.accessToken, s.uid), { timeout });
         check(session);
         return data;
       };
@@ -194,8 +200,15 @@ export function accounts(coda) {
             choices = await connectList(coda, action.name.trim(), action.password);
             continue;
           }
-          const s = await signIn(coda, action, choices);
+          const { s, askVideo } = await signIn(coda, action, choices);
+          action.password = '';
           assertOpen();
+          if (askVideo) {
+            const decision = await page.evaluate('return window.embyLogin.videoChoice()');
+            assertOpen();
+            if (decision !== 'audio' && decision !== 'auto') cancelled();
+            s.video = decision;
+          }
           if (await page.evaluate('return window.embyLogin.dismissed()')) cancelled();
           assertOpen();
           select(s, false);

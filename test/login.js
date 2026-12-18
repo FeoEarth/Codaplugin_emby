@@ -50,7 +50,20 @@ try {
     assert.equal(manual.password, ' local password ');
     assert.ok(manual.allowHttp && manual.audioOnly && manual.mode === 'manual');
     assert.equal(await page.inputValue('#password'), '');
+    for (const button of ['original', 'keep']) {
+      await page.evaluate(() => {
+        window.action = window.codaEvaluate
+          ? window.codaEvaluate('video', 'return window.embyLogin.videoChoice()', {}, false)
+            .then(() => window.answers.video) : window.embyLogin.videoChoice();
+      });
+      assert.ok(await page.isVisible('#policy'));
+      assert.equal(await page.isVisible('form'), false);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await page.click('#' + button);
+      assert.equal(await action(), button === 'original' ? 'auto' : 'audio');
+    }
     await next([], '测试重试');
+    assert.equal(await page.isVisible('#policy'), false);
     assert.equal(await page.innerText('#error'), '测试重试');
     await page.fill('#password', 'server-only');
     await page.click('#connect');

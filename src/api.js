@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Only addresses entered by the user or selected from their Connect list enter
-// this parser. Never turn an item Path, DirectStreamUrl or image URL into a request.
+// this parser. A media response must never choose a server or change this base.
 export function serverAddress(input) {
   const raw = String(input || '').trim();
   const authority = /^https?:\/\/([^/?#]+)/i.exec(raw)?.[1];

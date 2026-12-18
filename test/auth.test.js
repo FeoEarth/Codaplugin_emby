@@ -210,3 +210,33 @@ test('replacing the server at a saved URL does not expose the local token on res
   assert.ok(other.requests.length > 0);
   assert.ok(other.requests.every(r => !r.init.headers['X-Emby-Token'] && r.url.pathname.endsWith('/Public')));
 });
+
+test('an audio-only login needs explicit consent before using full video if the user cannot transcode', async () => {
+  const listener = { ...authenticated.User, Policy: { EnableAudioPlaybackTranscoding: false } };
+  for (const decision of ['auto', 'audio', null]) {
+    const h = host(url => url.pathname.endsWith('/Users/001') ? listener : standard(url),
+      [{ ...user, audioOnly: true }, decision]);
+    if (decision === null) await assert.rejects(h.auth.webLogin(), { code: 'cancelled' });
+    else {
+      const { credentials } = await h.auth.webLogin();
+      assert.equal(credentials.video, decision);
+      assert.ok(!JSON.stringify(credentials).includes('Policy'));
+    }
+    assert.equal(h.forms.length, 2);
+    assert.equal(h.requests.filter(x => x.init.method === 'POST').length, 1);
+  }
+  const h = host(url => url.pathname.endsWith('ByName') ? { ...authenticated, User: listener } : standard(url),
+    [{ ...user, audioOnly: true }, 'auto']);
+  assert.equal((await h.auth.webLogin()).credentials.video, 'auto');
+  assert.equal(h.requests.length, 2);
+});
+
+test('Connect checks the selected server policy without exposing the local token to the login page', async () => {
+  const h = host(url => url.pathname.endsWith('/Users/001')
+    ? { ...authenticated.User, Policy: { EnableAudioPlaybackTranscoding: false } } : service(url),
+    [connect, { ...choose, audioOnly: true }, 'audio']);
+  const { credentials } = await h.auth.webLogin();
+  assert.equal(credentials.video, 'audio');
+  assert.equal(h.forms.length, 3);
+  assert.doesNotMatch(JSON.stringify(h.forms), /local-token|server-key|connect-password/);
+});

@@ -15,7 +15,9 @@ https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/main/index.json
 3. 允许插件联网、打开网页登录窗口和使用交互登录页面。保留搜索和播放权限。清单声明 `hosts: ["*"]`，以便连接自选服务器。请先阅读[网络授权](#网络授权)，尤其是使用 NAS、IP 地址或 HTTP 时。
 4. 打开「设置 → 插件 → Emby → Emby · 账号 → 登录账号」或「添加账号」，选择「网页登录」。登录后若显示「使用」，点它切换到该账号。
 
-也可下载 [v1.0.0 安装包](https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/v1.0.0/emby.codaplugin) 后用文件导入。可用 [SHA256SUMS](https://github.com/FeoEarth/Codaplugin_emby/blob/v1.0.0/SHA256SUMS) 校验。优先使用支持交互登录的新版 Android 宿主和最新的 Android System WebView。
+已安装旧版时，打开「设置 → 插件 → 检查更新」，在「可更新」中选择 Emby。更新后如需恢复会话，请在插件详情中点账号旁的「使用」。
+
+也可下载 [v1.0.1 安装包](https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/v1.0.1/emby.codaplugin) 后用文件导入。可用 [SHA256SUMS](https://github.com/FeoEarth/Codaplugin_emby/blob/v1.0.1/SHA256SUMS) 校验。优先使用支持交互登录的新版 Android 宿主和最新的 Android System WebView。
 
 ## 登录
 
@@ -41,7 +43,11 @@ https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/main/index.json
 | 听视频，默认 | 兼容的文件优先走原始容器，便于按时间跳转。只听声音也可能消耗整段视频的流量。 |
 | 登录时勾选「听视频时只传音频」 | 请求服务器输出 192 kbps MP3。需有转码权限，省流量，但可能无法拖动，当前 Android 端也可能因无法验证时长拒播。改回默认方式需重新登录。 |
 
-直出依赖播放器支持容器与音轨，反代要保留 `Range` 请求、`206 Partial Content` 和 `Content-Range`。不兼容的音视频会尝试由服务器转码。播放失败时先用同一账号测试一首能直出的 MP3，再检查网络授权和 Emby 播放权限。
+**如果服务器禁止转码**，请保持「听视频时只传音频」未勾选。旧版已勾选的账号需要重新登录修改。新版登录时检测到该限制会提供「使用原片听视频」和「保留只传音频」两个选项。只有选择使用原片才会接收视频流。
+
+1.0.1 支持服务器签发的同站原片播放地址，并检查所有内置音轨。建议先试带 AAC 音轨的 MP4 或 MKV。只有杜比、TrueHD 或 DTS 音轨的文件需要设备具备相应解码能力，实际选轨由播放器决定。首页展示部分视频库的样本，全部媒体库仍可从「媒体库与歌单」进入。
+
+直出依赖播放器支持容器与音轨，反代要保留 `Range` 请求、`206 Partial Content` 和 `Content-Range`。不兼容的音视频会在服务器允许时尝试转码。播放失败时可先检查网络授权和 Emby 播放权限。
 
 ## 网络授权
 

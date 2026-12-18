@@ -23,6 +23,9 @@
     '.check{display:flex;align-items:flex-start;gap:9px;margin-top:18px}input[type=checkbox]{width:18px;height:18px;flex:none;accent-color:#207b4b;margin:2px 0}',
     '.check p{font-weight:400;margin-top:1px}#http,#error{color:var(--warn)}#error:not(:empty){margin-top:16px;font-size:14px}',
     '#submit{width:100%;color:#fff;background:#187047;min-height:48px;border-radius:12px;margin-top:20px;font-size:16px}#back{padding:0;color:var(--green);min-height:40px}',
+    '#policy{margin:20px 0}#policy h2{font-size:18px;margin-bottom:8px}#policy p{font-size:15px}',
+    '#policy button{display:block;width:100%;border-radius:12px;min-height:48px;margin-top:12px;background:var(--tab)}',
+    '#policy #original{background:#187047;color:white;margin-top:24px}',
     'footer{display:flex;align-items:center;justify-content:center;gap:7px;color:var(--soft);font-size:12px;text-align:center;margin:15px 0}',
     '[hidden]{display:none!important}@media(max-height:550px){main{padding-top:12px}header{margin-bottom:10px}label{margin-top:11px}}',
     '</style>',
@@ -45,7 +48,11 @@
     '<label class="check" id="video"><input type="checkbox" id="audio"><span>听视频时只传音频',
     '<p>默认直出可能传输完整视频。只传音频可省流量，但依赖服务器转码，可能无法播放或拖动。</p></span></label>',
     '<p id="error" role="alert"></p><button id="submit" type="submit"></button>',
-    '</fieldset></form><footer id="hint"></footer></main>'
+    '</fieldset></form><section id="policy" hidden aria-labelledby="policyTitle">',
+    '<h2 id="policyTitle">此账号不允许音频转码</h2>',
+    '<p>听视频需要接收原片，流量可能与观看视频相同。保留「只传音频」仍可听音乐，但这个账号无法听视频。</p>',
+    '<button type="button" id="original">使用原片听视频</button>',
+    '<button type="button" id="keep">保留只传音频</button></section><footer id="hint"></footer></main>'
   ].join('');
 
   const el = id => document.getElementById(id);
@@ -105,6 +112,15 @@
     done(action);
   }
 
+  function waitForAction() {
+    return new Promise(resolve => {
+      const timer = setTimeout(() => finish(null), 220000);
+      waiting = value => { clearTimeout(timer); resolve(value); };
+    });
+  }
+
+  el('original').onclick = () => finish('auto');
+  el('keep').onclick = () => finish('audio');
   el('manual').onclick = () => change('manual');
   el('connect').onclick = () => change('connect');
   el('back').onclick = () => finish({ mode: 'back' });
@@ -131,8 +147,17 @@
   change(mode);
   window.embyLogin = {
     dismissed: () => closed,
+    videoChoice() {
+      if (closed) return null;
+      form.hidden = true;
+      el('policy').hidden = false;
+      el('policy').scrollIntoView({ block: 'nearest' });
+      return waitForAction();
+    },
     next(rows, error) {
       if (closed) return null;
+      form.hidden = false;
+      el('policy').hidden = true;
       servers = rows;
       const index = el('server').selectedIndex;
       el('server').replaceChildren(...rows.map(row => new Option(row.name + ' · ' + row.address)));
@@ -141,10 +166,7 @@
       el('fields').disabled = false;
       el('error').textContent = error;
       if (error) el('error').scrollIntoView({ block: 'nearest' });
-      return new Promise(resolve => {
-        const timer = setTimeout(() => finish(null), 220000);
-        waiting = value => { clearTimeout(timer); resolve(value); };
-      });
+      return waitForAction();
     }
   };
 })();

@@ -101,6 +101,9 @@ function limitOf(limit) {
 
 export function library(coda, use) {
   const android = coda.device.platform === 'android';
+  // Some video-only servers expose MusicArtist via user items but omit /Artists.
+  // Remember a successful fallback for this login only.
+  const userArtists = new WeakSet();
 
   // All endpoints run as the selected ordinary user. Album/artist and playlist
   // details have different pagination contracts in Android's v1 adapter.
@@ -113,12 +116,26 @@ export function library(coda, use) {
       const size = limitOf(limit);
       const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
       const inPlaylist = endpoint.startsWith('/Playlists/');
-      const data = await get(endpoint, {
+      const params = {
         ...(inPlaylist ? {} : { Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }),
         ...(endpoint === path ? {} : { UserId: s.uid }),
         Fields: map === song ? 'DateCreated' : FIELDS,
         ...filters, StartIndex: start, Limit: size
-      });
+      };
+      let data;
+      if (endpoint === '/Artists') {
+        if (!userArtists.has(s)) {
+          try {
+            data = await get(endpoint, params);
+          } catch (error) {
+            if (error.code !== 'not-found') throw error;
+          }
+        }
+        if (!data) {
+          data = await get(path, { ...params, IncludeItemTypes: 'MusicArtist' });
+          if (Array.isArray(data.Items)) userArtists.add(s);
+        }
+      } else data = await get(endpoint, params);
       if (!Array.isArray(data.Items)) fail();
       const rows = data.Items;
       const total = Number.isSafeInteger(data.TotalRecordCount) && data.TotalRecordCount >= 0 ?
@@ -160,19 +177,46 @@ export function library(coda, use) {
       return { songs: items, hasMore, total, offset };
     }
 
-    async function views() {
+    async function viewRows() {
       const result = await get(user + '/Views');
       if (!Array.isArray(result.Items)) fail();
-      return libraryViews(s, result.Items);
+      return result.Items;
     }
 
-    return { page, all, detail, collection, views, id: (item, type) => itemId(coda, s, item, type) };
+    const views = async () => libraryViews(s, await viewRows());
+    return { page, all, detail, collection, viewRows, views, id: (item, type) => itemId(coda, s, item, type) };
   }
 
   const read = fn => (...args) => use((s, get) => fn(client(s, get), ...args));
   const search = (map, filters, endpoint) => read((db, text, limit, offset) =>
     db.page(map, { ...filters, SearchTerm: text.trim() }, limit, offset, endpoint));
-  const recent = (db, filters) => db.page(song, { ...filters, ...NEW }, 12).then(p => p.items);
+
+  // Android keeps the cached contents of omitted home slots. One slow server
+  // query must not invalidate the other slots, or be mistaken for an empty list.
+  async function optional(operation) {
+    try { return await operation; } catch (error) {
+      if (!['timeout', 'network', 'not-found', 'unavailable', 'invalid-response'].includes(error.code)) throw error;
+    }
+  }
+
+  async function home(s, get) {
+    const db = client(s, (path, values) => get(path, values, 5500));
+    const recent = (filters, limit = 12) => optional(db.page(song, {
+      ...filters, ...NEW, EnableTotalRecordCount: false
+    }, limit).then(page => page.items));
+    const [views, trending] = await Promise.all([optional(db.viewRows()), recent(MUSIC)]);
+    const playlists = views && libraryViews(s, views);
+    // Avoid a recursive sort of every episode on large servers. Sample one
+    // movie and one TV library. All libraries remain available in playlists.
+    const parents = ['movies', 'tvshows', 'musicvideos', 'homevideos', 'videos']
+      .map(type => views?.find(v => v.CollectionType?.toLowerCase() === type && identifier(v.Id))?.Id)
+      .filter(Boolean).slice(0, 2);
+    const batches = parents.length
+      ? await Promise.all(parents.map(ParentId => recent({ ...VIDEO, ParentId }, 12 / parents.length)))
+      : [await recent(VIDEO)];
+    const videos = batches.some(Boolean) ? batches.filter(Boolean).flat() : undefined;
+    return { trending, videos, playlists };
+  }
 
   return {
     'search@1': {
@@ -263,10 +307,7 @@ export function library(coda, use) {
         { slot: 'videos', title: '听视频', layout: 'songs', requiresLogin: true },
         { slot: 'playlists', title: '媒体库', layout: 'playlists', requiresLogin: true }
       ],
-      getHomeFeed: read(async db => {
-        const [trending, videos, playlists] = await Promise.all([recent(db, MUSIC), recent(db, VIDEO), db.views()]);
-        return { trending, videos, playlists };
-      })
+      getHomeFeed: () => use(home)
     }
   };
 }

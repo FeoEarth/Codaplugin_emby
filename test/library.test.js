@@ -184,10 +184,11 @@ test('video auto mode preserves native seeking, audio-only mode requests the ser
 test('no fabricated direct rights, audio streams, open-ended live streams or invalid IDs', async () => {
   for (const source of [{ SupportsDirectStream: false, SupportsTranscoding: false },
     { MediaStreams: [{ Type: 'Video', Codec: 'h264' }] }, { IsInfiniteStream: true }, { Id: '' },
-    { RequiresOpening: true }, { ServerId: 'other' }]) {
-    await assert.rejects(resolveAudio(trackInfo('mp3', 'mp3', source)), { code: 'unavailable' });
+    { RequiresOpening: true }, { ServerId: 'other' }, { ItemId: 'different' }]) {
+    await assert.rejects(resolveAudio(trackInfo('mp3', 'mp3', source)), { code: 'no-stream' });
   }
-  await assert.rejects(resolveAudio({ ErrorCode: 'NotAllowed' }), { code: 'unavailable' });
+  await assert.rejects(resolveAudio({ ErrorCode: 'NotAllowed' }), { code: 'rejected' });
+  await assert.rejects(resolveAudio({}), { code: 'invalid-response' });
 });
 
 test('quality lookup exposes only the selected tier and never generates a stream URL', async () => {
@@ -231,4 +232,124 @@ test('long lists page by server counts, including repeated tracks, without refet
   assert.equal(ids.length, 1203);
   assert.equal(new Set(ids).size, 602);
   assert.equal(h.requests.filter(x => x.url.pathname.endsWith('/Items/6')).length, 1);
+});
+
+const grant = '/videos/5/original.mkv?MediaSourceId=mediasource_4&PlaySessionId=play123&api_key=sample%2Btoken%3D';
+function restrictedVideo(overrides = {}) {
+  return trackInfo('mkv', 'aac', {
+    SupportsDirectStream: true, SupportsTranscoding: false, ItemId: '5',
+    MediaStreams: [
+      { Type: 'Video', Codec: 'h264', Index: 0 },
+      { Type: 'Audio', Codec: 'aac', Index: 1, BitRate: 192000 },
+      { Type: 'Audio', Codec: 'eac3', Index: 2, BitRate: 640000 }
+    ],
+    DefaultAudioStreamIndex: 2, DirectStreamUrl: grant, ...overrides
+  });
+}
+
+test('keeps the issued video grant and reverse proxy path with AAC behind a Dolby default', async () => {
+  for (const prefix of ['', '/emby', 'https://music.test:8920/proxy/emby']) {
+    const { url, audio } = await resolveAudio(restrictedVideo({ DirectStreamUrl: prefix + grant }), { video: true });
+    assert.equal(url.href, 'https://music.test:8920/proxy/emby' + grant);
+    assert.equal(audio.bitrate, 192000);
+    assert.equal(audio.title, '视频原声');
+    assert.equal(audio.size, 9000000);
+  }
+  const unsigned = grant.split('&api_key')[0];
+  const { url } = await resolveAudio(restrictedVideo({ DirectStreamUrl: unsigned, AddApiKeyToDirectStreamUrl: true }), { video: true });
+  assert.equal(url.searchParams.get('api_key'), 'sample+token=');
+  assert.equal(url.pathname, '/proxy/emby/videos/5/original.mkv');
+});
+
+test('allows device-dependent tracks without transcode rights and prefers a portable alternative', async () => {
+  for (const Codec of ['ac3', 'eac3', 'truehd', 'dts']) {
+    const info = restrictedVideo({ MediaStreams: [{ Type: 'Audio', Codec, Index: 1 }] });
+    const { url } = await resolveAudio(info, { video: true });
+    assert.ok(url.pathname.endsWith('/original.mkv'));
+    info.MediaSources.push({ ...videoInfo.MediaSources[0], Id: 'second' });
+    const alternate = await resolveAudio(info, { video: true });
+    assert.equal(alternate.url.searchParams.get('MediaSourceId'), 'second');
+    assert.equal(alternate.url.searchParams.get('Static'), 'true');
+  }
+});
+
+test('honors audio-only and explicit direct-stream restrictions even when a video grant exists', async () => {
+  await assert.rejects(resolveAudio(restrictedVideo(), { video: true, audioOnly: true }), { code: 'unsupported' });
+  await assert.rejects(resolveAudio(restrictedVideo({ SupportsDirectStream: false }), { video: true }), { code: 'no-stream' });
+  const { url } = await resolveAudio(restrictedVideo({ SupportsTranscoding: true }), { video: true, audioOnly: true });
+  assert.ok(url.pathname.endsWith('/Audio/5/stream.mp3'));
+  assert.equal(url.searchParams.get('AudioStreamIndex'), '2');
+});
+
+test('rejects a foreign, malformed, mixed-session or mismatched grant without forwarding its query', async () => {
+  for (const DirectStreamUrl of ['https://hostile.test' + grant, '//hostile.test' + grant,
+    '/other-tenant' + grant, '/%2e%2e' + grant, grant.replace('/5/', '/6/'),
+    grant.replace('.mkv', '.mp4'), grant.replace('play123', 'other'), grant.replace('mediasource_4', 'mediasource_8'),
+    grant.replace('sample', 'another'), grant + '&api_Key=duplicate', grant + '&DeviceId=another',
+    grant + '&UserId=wrong', grant + '&target=https://hostile.test', grant + '#fragment']) {
+    const { url } = await resolveAudio(restrictedVideo({ DirectStreamUrl }), { video: true });
+    assert.equal(url.origin, 'https://music.test:8920');
+    assert.equal(url.pathname, '/proxy/emby/Audio/5/stream.mkv');
+    assert.equal(url.searchParams.get('api_key'), 'sample+token=');
+    assert.equal(url.searchParams.get('PlaySessionId'), 'play123');
+    assert.equal(url.searchParams.has('target'), false);
+  }
+});
+
+test('artists use a per-session fallback only on 404 and preserve user filters and pagination', async () => {
+  const h = host(url => url.pathname.endsWith('/Artists') ? 404 : catalog(url));
+  const { credentials } = await h.auth.webLogin();
+  const followed = await h.library.getFollowedArtists();
+  assert.equal(followed[0].name, artist.Name);
+  const url = h.requests.at(-1).url;
+  assert.ok(url.pathname.endsWith('/Users/001/Items'));
+  assert.equal(url.searchParams.get('IncludeItemTypes'), 'MusicArtist');
+  assert.equal(url.searchParams.get('IsFavorite'), 'true');
+  await h.search.searchArtists('Test', 12, 24);
+  const params = h.requests.at(-1).url.searchParams;
+  assert.equal(params.get('SearchTerm'), 'Test');
+  assert.equal(params.get('StartIndex'), '24');
+  assert.equal(params.get('Limit'), '12');
+  assert.equal(params.has('IsFavorite'), false);
+  await h['coda.browse@1'].getTopArtists(5);
+  const hits = () => h.requests.filter(x => x.url.pathname.endsWith('/Artists')).length;
+  assert.equal(hits(), 1);
+  await h.auth.restoreSession(credentials);
+  await h.library.getFollowedArtists();
+  assert.equal(hits(), 2);
+
+  const locked = host(url => url.pathname.endsWith('/Artists') ? 403 : catalog(url));
+  await locked.auth.webLogin();
+  await assert.rejects(locked.library.getFollowedArtists(), { code: 'forbidden' });
+  assert.equal(locked.requests.some(x => x.url.pathname.endsWith('/Items')), false);
+});
+
+test('home avoids a global video sort and keeps unaffected slots when one or all video libraries time out', async () => {
+  let failAll = false;
+  const h = host((url, init) => {
+    if (url.pathname.endsWith('/Views')) return result([{ Id: '7', CollectionType: 'movies' },
+      { Id: '8', CollectionType: 'tvshows' }, { Id: '9', CollectionType: 'movies' }]);
+    if (url.searchParams.get('MediaTypes') === 'Video' &&
+        (failAll || url.searchParams.get('ParentId') === '7')) throw Object.assign(Error(), { code: 'timeout' });
+    return catalog(url);
+  });
+  await h.auth.webLogin();
+  const feed = await h['coda.home@1'].getHomeFeed();
+  assert.equal(feed.videos.length, 1);
+  assert.equal(feed.trending.length, 1);
+  assert.equal(feed.playlists.length, 4);
+  const calls = h.requests.filter(r => r.url.searchParams.get('MediaTypes') === 'Video');
+  assert.deepEqual(calls.map(x => x.url.searchParams.get('ParentId')), ['7', '8']);
+  assert.ok(calls.every(x => x.init.timeout < 12000 && x.url.searchParams.get('EnableTotalRecordCount') === 'false'));
+  failAll = true;
+  const partial = await h['coda.home@1'].getHomeFeed();
+  assert.equal(partial.videos, undefined);
+  assert.equal(partial.trending.length, 1);
+  assert.equal(partial.playlists.length, 4);
+});
+
+test('home never disguises an expired login as a partial library', async () => {
+  const h = host(url => url.searchParams.get('MediaTypes') === 'Video' ? 401 : catalog(url));
+  await h.auth.webLogin();
+  await assert.rejects(h['coda.home@1'].getHomeFeed(), { code: 'auth-required' });
 });

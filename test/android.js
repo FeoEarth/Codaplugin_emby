@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import assert from 'node:assert/strict';
-import { manifest, script, user, standard } from './host.js';
+import { manifest, script, user, standard, song, video, result, trackInfo } from './host.js';
 import { serverAddress } from '../src/api.js';
 import { seek } from './seek.js';
 
@@ -65,9 +65,20 @@ try {
       return { status: r.status, headers: Object.fromEntries(r.headers),
         body: Buffer.from(await r.arrayBuffer()).toString('base64') };
     }
-    const data = standard(url);
+    const data = demo(url);
     return { status: typeof data === 'number' ? data : 200, headers: {},
       body: Buffer.from(JSON.stringify(data)).toString('base64') };
+  }
+
+  function demo(url) {
+    if (url.pathname.endsWith('/Items')) return result([song, video]);
+    if (!url.pathname.endsWith('/Items/5/PlaybackInfo')) return standard(url);
+    return trackInfo('mkv', 'eac3', {
+      ItemId: '5', SupportsTranscoding: false, DefaultAudioStreamIndex: 2,
+      MediaStreams: [{ Type: 'Audio', Codec: 'aac', Index: 1 }, { Type: 'Audio', Codec: 'eac3', Index: 2 }],
+      DirectStreamUrl: '/videos/5/original.mkv?DeviceId=' + signed.credentials.deviceId +
+        '&MediaSourceId=mediasource_4&PlaySessionId=play123&api_key=sample%2Btoken%3D'
+    });
   }
 
   async function bridge([method, raw, id]) {
@@ -126,7 +137,7 @@ try {
   assert.equal(await call('auth', 'validate', signed.credentials), 'valid');
   const songs = await call('search', 'searchSongs', 'Coda', 20, 0);
   assert.ok(songs.items.length);
-  const targets = live ? songs.items : [songs.items[0]];
+  const targets = songs.items;
   if (live) {
     const views = await call('library', 'getUserPlaylists');
     const liked = await call('library', 'getLikedSongs');
@@ -151,7 +162,10 @@ try {
     const url = new URL(source.url);
     assert.equal(url.origin, new URL(login.address).origin);
     assert.ok(url.searchParams.has('api_key'));
-    if (!live) continue;
+    if (!live) {
+      assert.equal(url.pathname, track.data.video ? '/proxy/emby/videos/5/original.mkv' : '/proxy/emby/Audio/4/stream.flac');
+      continue;
+    }
     await verifyStream(source, url);
   }
   if (live) {
