@@ -61,6 +61,8 @@ async function signIn(coda, action, choices) {
     throw coda.sources.error('invalid-argument', '请核对服务器地址和 HTTP 授权。');
   const s = await identify(coda, address, choice?.serverId);
   s.video = action.audioOnly ? 'audio' : 'auto';
+  if (s.video === 'auto' && coda.device.platform === 'android' && s.base.startsWith('https://') &&
+      ['continuous', 'ranges'].includes(action.videoRead)) s.videoRead = action.videoRead;
   let user;
   if (choice) {
     s.connectId = choice.connectId;
@@ -190,7 +192,9 @@ export function accounts(coda) {
       while (true) {
         assertOpen();
         const rows = choices.map(({ name, address }) => ({ name, address }));
-        const action = await page.evaluate('return window.embyLogin.next(rows, error)', { rows, error });
+        const action = await page.evaluate('return window.embyLogin.next(rows, error, android)', {
+          rows, error, android: coda.device.platform === 'android'
+        });
         assertOpen();
         if (!action || action.mode === 'cancel') cancelled();
         error = '';
@@ -244,6 +248,8 @@ export function accounts(coda) {
       await request(coda, s.base + '/Sessions/Logout', embyHeaders(coda, s.deviceId, s.accessToken, s.uid),
         { method: 'POST', json: {} });
     } catch (e) {
+      if (strict && e.code === 'not-found')
+        throw coda.sources.error('unsupported', '服务器未提供撤销会话接口。可移除本机账号，并在服务器端撤销登录。');
       if (strict && e.code !== 'auth-required') throw e;
     }
   }

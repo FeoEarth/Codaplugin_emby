@@ -42,6 +42,7 @@ export async function sectionCards(db, key, offset, limit) {
   if (!view || !Number.isSafeInteger(offset) || offset < 0 || offset > MAX_INDEX)
     throw db.invalidSection();
   const total = await db.count(view);
+  if (total === 'series') return db.shows(view, offset, limit);
   if (total == null) {
     // A server that omits counts can still be browsed one block at a time.
     const block = await db.block(view, offset);

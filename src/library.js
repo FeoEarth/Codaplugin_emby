@@ -10,6 +10,7 @@ const ALBUMS = { IncludeItemTypes: 'MusicAlbum' };
 const PLAYLISTS = { IncludeItemTypes: 'Playlist' };
 const NEW = { SortBy: 'DateCreated,SortName', SortOrder: 'Descending' };
 const ORDER = { SortBy: 'ParentIndexNumber,IndexNumber,SortName' };
+const EPISODES = { ...ORDER, IncludeItemTypes: 'Episode' };
 const PAGE_SIZE = 200;
 const LIGHT = { EnableUserData: false, EnableImageTypes: 'Primary', ImageTypeLimit: 1 };
 const SHELVES = [{ id: 'views', title: '媒体库' }, { id: 'lists', title: '歌单' },
@@ -35,6 +36,8 @@ function credits(s, row) {
 }
 
 function song(s, row) {
+  if (row.IsFolder || ['Series', 'Season', 'Folder', 'BoxSet', 'Playlist', 'MusicAlbum', 'MusicArtist'].includes(row.Type))
+    return null;
   const video = row.MediaType === 'Video' || ['Video', 'Movie', 'Episode', 'MusicVideo', 'Trailer'].includes(row.Type);
   if (!video && row.MediaType !== 'Audio' && row.Type !== 'Audio') return null;
   const artists = credits(s, row);
@@ -55,6 +58,7 @@ function song(s, row) {
 }
 
 function album(s, row) {
+  if (row.Type && row.Type !== 'MusicAlbum') return null;
   const date = Date.parse(row.PremiereDate || '');
   return {
     id: itemKey(s, 'album', row.Id), title: label(row.Name),
@@ -64,6 +68,7 @@ function album(s, row) {
 }
 
 function artist(s, row) {
+  if (row.Type && !['MusicArtist', 'Artist'].includes(row.Type)) return null;
   return {
     id: itemKey(s, 'artist', row.Id), name: label(row.Name), coverUrl: cover(s, row),
     description: label(row.Overview), songCount: row.SongCount, albumCount: row.AlbumCount
@@ -71,11 +76,24 @@ function artist(s, row) {
 }
 
 function playlist(s, row) {
+  if (row.Type && row.Type !== 'Playlist') return null;
   return {
     id: itemKey(s, 'list', row.Id), title: label(row.Name), trackCount: row.ChildCount,
     coverUrl: cover(s, row), description: label(row.Overview), isOwned: false, isSubscribed: true
   };
 }
+
+function series(s, row) {
+  if (row.Type !== 'Series') return null;
+  return { id: itemKey(s, 'series', row.Id), title: '剧集 · ' + label(row.Name), coverUrl: cover(s, row),
+    isOwned: false, isSubscribed: true, trackCount: row.RecursiveItemCount };
+}
+
+// Some servers return Series folders even with IsFolder=false and
+// MediaTypes=Video. Only real episodes may enter the playback queue.
+const libraryEntry = (s, row) => series(s, row) || song(s, row);
+const searchList = (s, row) => series(s, row) || playlist(s, row);
+const isSeries = item => item.id.includes('.series.');
 
 // Synthetic lists only carry IDs. Requests derive their parents and filters here,
 // never from a URL, an Emby file path or arbitrary opaque data in a saved queue.
@@ -128,7 +146,8 @@ export function library(coda, use) {
       const params = {
         ...(inPlaylist ? {} : { Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }),
         ...(endpoint === path ? {} : { UserId: s.uid }),
-        Fields: map === song ? 'DateCreated' : FIELDS, ...LIGHT,
+        Fields: map === song || map === libraryEntry ? 'DateCreated' : FIELDS, ...LIGHT,
+        ...(filters.IsFavorite ? { EnableUserData: true } : {}),
         ...filters, StartIndex: start, Limit: size
       };
       let data;
@@ -153,9 +172,16 @@ export function library(coda, use) {
       const items = [];
       for (const row of rows) {
         if (!identifier(row?.Id) || (row.ServerId && row.ServerId !== s.serverId)) fail();
+        if (filters.IsFavorite && row.UserData?.IsFavorite === false) continue;
+        if (filters.IncludeItemTypes === 'Audio' && map !== artist && row.Type !== 'Audio' && row.MediaType !== 'Audio') continue;
+        if (filters.IncludeItemTypes === 'Episode' && row.Type && row.Type !== 'Episode') continue;
         const item = map(s, row);
         if (item) items.push(item);
       }
+      // A compatibility server may ignore type filters and report the size of
+      // its whole library. Never drain those unrelated pages as an account list.
+      if (rows.length && !items.length && !inPlaylist)
+        return { items, total: 0, hasMore: false, nextOffset: end };
       return { items, total, hasMore: !!rows.length && (total == null ? rows.length >= size : end < total),
         nextOffset: end };
     }
@@ -163,9 +189,17 @@ export function library(coda, use) {
     async function all(map, filters, endpoint) {
       const items = [];
       let offset = 0;
+      let previous;
       // Some servers cap Limit. Always advance by the actual number of Emby rows.
       for (let n = 0; n < 500; n++) {
         const batch = await page(map, filters, PAGE_SIZE, offset, endpoint);
+        // Some adapters ignore StartIndex. Account lists contain unique IDs,
+        // but real playlists can legitimately repeat the same sequence.
+        if (!endpoint?.startsWith('/Playlists/')) {
+          const current = batch.items.map(item => item.id).join(',');
+          if (current === previous) return items;
+          previous = current;
+        }
         items.push(...batch.items);
         if (!batch.hasMore) return items;
         offset = batch.nextOffset;
@@ -205,10 +239,17 @@ export function library(coda, use) {
     function count(item) {
       const part = section(item);
       return memo('count:' + part.kind + ':' + part.parent, async () => {
-        const result = await page(song, sectionFilters(part), 1);
+        const result = await page(libraryEntry, sectionFilters(part), 1);
         if (!result.items.length) return 0;
+        if (isSeries(result.items[0])) return 'series';
         return result.total >= result.items.length ? result.total : undefined;
       }, 90000);
+    }
+
+    function shows(item, offset, limit) {
+      const { parent } = section(item);
+      return page(series, { IncludeItemTypes: 'Series', ...NEW,
+        ParentId: parent === 'all' ? undefined : parent }, limit, offset);
     }
 
     function block(item, index) {
@@ -221,9 +262,17 @@ export function library(coda, use) {
         let offset = start, hasMore;
         do {
           const remaining = start + SECTION_SIZE - offset;
-          const batch = await page(song, filters, remaining, offset);
+          const batch = await page(libraryEntry, filters, remaining, offset);
+          if (!items.length && batch.items.length && batch.items.every(isSeries)) {
+            memo('count:' + key, () => 'series', 90000);
+            // A library shortcut can only display songs. Preview the most
+            // recently added series here. Explore lists every series by name.
+            const first = batch.items[0];
+            const episodes = await page(song, { ...EPISODES, ParentId: id(first, 'series') }, remaining);
+            return { items: episodes.items, title: first.title, hasMore: false };
+          }
           if (batch.total > 0) memo('count:' + key, () => batch.total, 90000);
-          items.push(...batch.items.slice(0, remaining));
+          items.push(...batch.items.slice(0, remaining).filter(row => !isSeries(row)));
           offset = batch.nextOffset;
           hasMore = batch.hasMore;
         } while (hasMore && offset < start + SECTION_SIZE);
@@ -231,7 +280,7 @@ export function library(coda, use) {
       });
     }
 
-    return { page, all, detail, collection, viewRows, views, id, count, block, invalidSection, memo };
+    return { page, all, detail, collection, viewRows, views, id, count, block, shows, invalidSection, memo };
   }
 
   const read = fn => (...args) => use((s, get) => fn(client(s, get), ...args));
@@ -273,7 +322,7 @@ export function library(coda, use) {
       searchSongs: search(song, TRACKS),
       searchAlbums: search(album, ALBUMS),
       searchArtists: search(artist, MUSIC, '/Artists'),
-      searchPlaylists: search(playlist, PLAYLISTS)
+      searchPlaylists: search(searchList, PLAYLISTS)
     },
     'songs@1': {
       getSongs: read(async (db, songs) => {
@@ -299,9 +348,15 @@ export function library(coda, use) {
     },
     'catalog@1': {
       getPlaylistDetail: read(async (db, item, limit, offset) => {
+        if (String(item?.id || '').split('.')[1] === 'series') {
+          const parent = db.id(item, 'series');
+          const tracks = await db.memo('episodes:' + parent + ':' + limitOf(limit) + ':' + (offset || 0),
+            () => db.collection({ ...EPISODES, ParentId: parent }, undefined, limit, offset));
+          return { playlist: { id: item.id, title: item.title, isOwned: false }, ...tracks };
+        }
         if (android && String(item?.id || '').split('.')[1] !== 'list') {
-          const { items } = await db.block(item);
-          const card = { id: item.id, title: item.title, isOwned: false, trackCount: items.length };
+          const { items, title } = await db.block(item);
+          const card = { id: item.id, title: title || item.title, isOwned: false, trackCount: items.length };
           return { playlist: card, songs: items, total: items.length, offset: 0, hasMore: false };
         }
         const id = db.id(item, 'list|music|video|mixed');

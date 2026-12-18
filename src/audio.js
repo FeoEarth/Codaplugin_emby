@@ -56,13 +56,21 @@ function candidate(source, song, s, id, playSession) {
   return { ...base, stream: preferred, direct: false, rank: 4 };
 }
 
-// An Emby server can issue a playback grant for /videos/{id}/original.ext
-// only. Retain that exact route and query, never a server-provided authority,
-// a file path, or a redirect. Keep the user's reverse proxy prefix intact.
+// Only accept known video routes on the configured API base. Preserve the
+// reverse proxy prefix, never a server-provided authority or storage path.
 function originalVideoUrl(s, id, source, playSession, format) {
   const value = source.DirectStreamUrl;
   if (!playSession || typeof value !== 'string' || value.length > 8192 || /[\\#\s\x00-\x1f\x7f]/.test(value)) return;
   const relative = value.startsWith(s.base + '/') ? value.slice(s.base.length) : value;
+  // Some compatible servers issue an opaque playback ticket. It has no
+  // item/session fields in the URL, so require the binding on the source
+  // itself. Rebuild the path on this login's API base. Never follow a
+  // returned storage path, host or arbitrary parameters in the plugin.
+  const ticket = /^\/(?:emby\/)?play\/video\/([a-zA-Z0-9_-]{1,160})\?api_key=([^&?]+)$/.exec(relative);
+  if (ticket && identifier(source.ItemId) === id && source.SupportsDirectStream === true) {
+    if (new URLSearchParams('api_key=' + ticket[2]).get('api_key') !== s.accessToken) return;
+    return s.base + '/play/video/' + ticket[1] + query({ api_key: s.accessToken });
+  }
   const match = /^\/?(?:emby\/)?(videos\/([\w-]+)\/original\.([a-z0-9]+))\?([^?]+)$/i.exec(relative);
   if (!match || match[2] !== id || match[3].toLowerCase() !== format) return;
   const expected = new Map([
@@ -142,12 +150,15 @@ async function selectSource(coda, pending, s, get, song) {
   const title = direct ? (video ? '视频原声' : '原音') : 'Emby 转码';
   const metadata = { title, format, quality, durationMs, bitrate };
   if (direct && Number.isSafeInteger(source.Size) && source.Size > 0) metadata.size = source.Size;
-  // Android PluginByteRanges seeds MediaExtractor with a single 100 KiB
-  // prefix, reused on first open. It strictly checks each 206 against size.
-  // HTTP, transcodes, and unknown sizes must keep normal v1 transport.
-  if (video && metadata.size && android && s.base.startsWith('https://'))
-    metadata.boundedRanges = true;
-  return { id, source, stream, direct, url: choice.url, playSession, metadata };
+  // Android couples the 100 KiB probe to successive 256 KiB GETs. If a
+  // window covers less than one second, prefer Media3's normal continuous
+  // reads. Use the whole container's rate, never just the audio track's.
+  if (video && metadata.size && android && s.base.startsWith('https://')) {
+    const lowRate = metadata.size / durationMs * 1000 <= 256 * 1024;
+    if (s.videoRead === 'ranges' || (s.videoRead !== 'continuous' && lowRate))
+      metadata.boundedRanges = true;
+  }
+  return { id, source, stream, direct, video, url: choice.url, playSession, metadata };
 }
 
 export function playback(coda, use) {
@@ -159,8 +170,16 @@ export function playback(coda, use) {
     timeoutMs: 30000,
     qualityOptions(song) {
       return use(async (s, get) => {
-        const { metadata: { title, format, quality } } = await selectSource(coda, pending, s, get, song);
-        return [{ title: title + ' · ' + format.toUpperCase(), quality }];
+        const { metadata, direct, video, source } = await selectSource(coda, pending, s, get, song);
+        const parts = [metadata.title, metadata.format.toUpperCase()];
+        if (direct && video && coda.device.platform === 'android') {
+          const tracks = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
+          const first = codecOf(tracks.find(t => t.Type === 'Audio' && !t.IsExternal));
+          if (portable.includes(first) || ['ac3', 'eac3', 'dts', 'truehd'].includes(first))
+            parts.push('首轨 ' + first.toUpperCase());
+          parts.push(metadata.boundedRanges ? '分段' : '连续');
+        }
+        return [{ title: parts.join(' · '), quality: metadata.quality }];
       });
     },
     getAudioSource(song) {

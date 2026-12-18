@@ -47,6 +47,11 @@
     '<label class="check" id="http" hidden><input id="allow" type="checkbox"><span>我信任此网络，允许通过 HTTP 明文传输凭证和媒体。</span></label>',
     '<label class="check" id="video"><input type="checkbox" id="audio"><span>听视频时只传音频',
     '<p>默认直出可能传输完整视频。只传音频可省流量，但依赖服务器转码，可能无法播放或拖动。</p></span></label>',
+    '<div id="transport" hidden><label for="read">原片读取方式</label><select id="read" aria-describedby="readHint">',
+    '<option value="auto">自动（按原片码率选择）</option><option value="continuous">连续读取</option>',
+    '<option value="ranges">分段读取</option></select>',
+    '<p id="readHint">频繁缓冲时试连续读取。起播超时时试分段读取。</p></div>',
+    '<p id="trust">只连接可信服务。播放地址可能包含会话令牌，并按服务器指示跳转到媒体节点。</p>',
     '<p id="error" role="alert"></p><button id="submit" type="submit"></button>',
     '</fieldset></form><section id="policy" hidden aria-labelledby="policyTitle">',
     '<h2 id="policyTitle">此账号不允许音频转码</h2>',
@@ -57,7 +62,7 @@
 
   const el = id => document.getElementById(id);
   const form = document.querySelector('form');
-  let mode = 'manual', waiting, closed = false;
+  let mode = 'manual', waiting, closed = false, android = false;
   let servers = [];
 
   function resetSecret() {
@@ -66,14 +71,20 @@
     el('eye').textContent = '显示';
   }
 
+  function updateTransport() {
+    el('transport').hidden = !android || mode === 'connect' || !el('http').hidden || el('audio').checked;
+  }
+
   function updateAddress() {
     const address = mode === 'choose' ? servers[el('server').selectedIndex]?.address || '' :
       mode === 'manual' ? el('address').value.trim() : '';
     el('chosen').textContent = mode === 'choose' ? address : '';
     const insecure = /^http:/i.test(address);
+    el('trust').hidden = mode === 'connect';
     el('http').hidden = !insecure;
     el('allow').required = insecure;
     el('allow').checked = false;
+    updateTransport();
   }
 
   function change(next) {
@@ -126,6 +137,7 @@
   el('back').onclick = () => finish({ mode: 'back' });
   el('address').oninput = updateAddress;
   el('server').onchange = updateAddress;
+  el('audio').onchange = updateTransport;
   el('eye').onclick = () => {
     const hide = el('password').type === 'text';
     el('password').type = hide ? 'password' : 'text';
@@ -140,7 +152,8 @@
     finish({
       mode, address: el('address').value.trim(), name: el('name').value.trim(),
       password: el('password').value, index: el('server').selectedIndex,
-      allowHttp: el('allow').checked, audioOnly: el('audio').checked
+      allowHttp: el('allow').checked, audioOnly: el('audio').checked,
+      videoRead: el('transport').hidden ? 'auto' : el('read').value
     });
   };
   window.addEventListener('coda:dismiss', () => { closed = true; finish(null); });
@@ -154,8 +167,9 @@
       el('policy').scrollIntoView({ block: 'nearest' });
       return waitForAction();
     },
-    next(rows, error) {
+    next(rows, error, isAndroid) {
       if (closed) return null;
+      android = isAndroid === true;
       form.hidden = false;
       el('policy').hidden = true;
       servers = rows;

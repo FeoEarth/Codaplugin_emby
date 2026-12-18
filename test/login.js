@@ -29,15 +29,27 @@ try {
     const next = async (rows = [], error = '') => {
       await page.evaluate(({ rows, error }) => {
         window.action = window.codaEvaluate ?
-          window.codaEvaluate('submit', 'return window.embyLogin.next(rows, error)', { rows, error }, false)
-            .then(() => window.answers.submit) : window.embyLogin.next(rows, error);
+          window.codaEvaluate('submit', 'return window.embyLogin.next(rows, error, android)', { rows, error, android: true }, false)
+            .then(() => window.answers.submit) : window.embyLogin.next(rows, error, true);
       }, { rows, error });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     };
     const action = () => page.evaluate(() => window.action);
     await next();
     if (process.env.SCREENSHOTS) await page.screenshot({ path: join(process.env.SCREENSHOTS, width + '.png'), fullPage: true });
+    assert.equal(await page.inputValue('#read'), 'auto');
+    await page.fill('#address', 'https://nas.test');
+    await page.selectOption('#read', 'continuous');
+    await page.check('#audio');
+    assert.equal(await page.isVisible('#transport'), false);
+    await page.uncheck('#audio');
+    assert.equal(await page.isVisible('#transport'), true);
+    await page.fill('#name', 'Local');
+    await page.click('#submit');
+    assert.equal((await action()).videoRead, 'continuous');
+    await next();
     await page.fill('#address', 'http://nas.test:8096/media');
+    assert.equal(await page.isVisible('#transport'), false);
     await page.fill('#name', 'Local');
     await page.fill('#password', ' local password ');
     assert.ok(await page.isVisible('#http'));
@@ -48,6 +60,7 @@ try {
     await page.click('#submit');
     const manual = await action();
     assert.equal(manual.password, ' local password ');
+    assert.equal(manual.videoRead, 'auto');
     assert.ok(manual.allowHttp && manual.audioOnly && manual.mode === 'manual');
     assert.equal(await page.inputValue('#password'), '');
     for (const button of ['original', 'keep']) {
@@ -66,6 +79,7 @@ try {
     assert.equal(await page.isVisible('#policy'), false);
     assert.equal(await page.innerText('#error'), '测试重试');
     await page.fill('#password', 'server-only');
+    await page.uncheck('#audio');
     await page.click('#connect');
     assert.equal(await page.inputValue('#password'), '');
     assert.equal(await page.isVisible('#local'), false);
@@ -77,7 +91,13 @@ try {
       { name: 'Home', address: 'http://192.168.1.8:8096' }];
     await next(choices);
     assert.equal(await page.locator('img').count(), 0);
+    assert.equal(await page.isVisible('#transport'), true);
+    await page.selectOption('#read', 'ranges');
+    await page.click('#submit');
+    assert.equal((await action()).videoRead, 'ranges');
+    await next(choices);
     await page.selectOption('#server', { index: 1 });
+    assert.equal(await page.isVisible('#transport'), false);
     assert.ok(await page.isVisible('#http'));
     await page.check('#allow');
     await page.click('#submit');

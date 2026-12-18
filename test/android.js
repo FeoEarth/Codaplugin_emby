@@ -71,6 +71,10 @@ try {
   }
 
   function demo(url) {
+    if (url.pathname.endsWith('/Items/60/PlaybackInfo')) return trackInfo('mkv', 'aac', {
+      ItemId: '60', Size: 154500000, SupportsDirectStream: true, SupportsTranscoding: false,
+      DirectStreamUrl: '/play/video/opaque-60?api_key=sample%2Btoken%3D'
+    });
     if (url.pathname.endsWith('/Views'))
       return result([{ Id: '8', CollectionType: 'tvshows', Name: 'Test' }]);
     if (url.searchParams.get('ParentId') === '8') {
@@ -155,6 +159,10 @@ try {
     assert.equal(last.hasMore, false);
     assert.equal(last.songs.length, 1);
     assert.match(last.songs[0].id, /\.t\.60$/);
+    const continuous = await call('playback.audio', 'getAudioSource', last.songs[0], 'standard');
+    assert.equal(new URL(continuous.url).pathname, '/proxy/emby/play/video/opaque-60');
+    assert.equal(continuous.boundedRanges, undefined);
+    assert.equal(continuous.size, 154500000);
   }
   if (live) {
     const views = await call('library', 'getUserPlaylists');
