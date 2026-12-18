@@ -48,7 +48,15 @@ try {
     await page.click('#submit');
     assert.equal((await action()).videoRead, 'continuous');
     await next();
+    await page.fill('#address', 'https://tv.example.com');
+    await page.click('#nodeBox summary');
+    await page.fill('#node', 'edge.example.com');
+    await page.fill('#name', 'Local');
+    await page.click('#submit');
+    assert.equal((await action()).videoNode, 'edge.example.com');
+    await next();
     await page.fill('#address', 'http://nas.test:8096/media');
+    assert.equal(await page.inputValue('#node'), '');
     assert.equal(await page.isVisible('#transport'), false);
     await page.fill('#name', 'Local');
     await page.fill('#password', ' local password ');
@@ -61,6 +69,7 @@ try {
     const manual = await action();
     assert.equal(manual.password, ' local password ');
     assert.equal(manual.videoRead, 'auto');
+    assert.equal(manual.videoNode, '');
     assert.ok(manual.allowHttp && manual.audioOnly && manual.mode === 'manual');
     assert.equal(await page.inputValue('#password'), '');
     for (const button of ['original', 'keep']) {
@@ -96,7 +105,10 @@ try {
     await page.click('#submit');
     assert.equal((await action()).videoRead, 'ranges');
     await next(choices);
+    await page.click('#nodeBox summary');
+    await page.fill('#node', '*.example.com');
     await page.selectOption('#server', { index: 1 });
+    assert.equal(await page.inputValue('#node'), '');
     assert.equal(await page.isVisible('#transport'), false);
     assert.ok(await page.isVisible('#http'));
     await page.check('#allow');

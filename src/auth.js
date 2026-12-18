@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { embyHeaders, fingerprint, identifier, identify, label, query, request, scope, serverAddress, token } from './api.js';
+import { nodeRule } from './transfer.js';
 
 const CONNECT = 'https://connect.emby.media/service';
 
@@ -63,6 +64,10 @@ async function signIn(coda, action, choices) {
   s.video = action.audioOnly ? 'audio' : 'auto';
   if (s.video === 'auto' && coda.device.platform === 'android' && s.base.startsWith('https://') &&
       ['continuous', 'ranges'].includes(action.videoRead)) s.videoRead = action.videoRead;
+  if (s.video === 'auto' && coda.device.platform === 'android' && action.videoNode) {
+    s.videoNode = nodeRule(s.base, action.videoNode);
+    if (!s.videoNode) throw coda.sources.error('invalid-node', '播放节点域名无效。');
+  }
   let user;
   if (choice) {
     s.connectId = choice.connectId;
@@ -108,6 +113,7 @@ function loginError(error) {
     'not-found': '找不到 Emby 接口，请检查反代路径。请勿填写 /web 页面地址。',
     'invalid-response': '未收到 Emby 数据，请核对服务器地址和反代设置。',
     'invalid-argument': '请检查服务器地址和 HTTP 授权。',
+    'invalid-node': '请填写与服务器同级的节点域名，如 edge.example.com 或 *.example.com，不确定请留空。',
     'rate-limited': '请求过于频繁，请稍后重试。',
     'no-server': '此账号没有可用的服务器，请先在 Emby 中关联。',
     'server-mismatch': '服务器 ID 与 Connect 记录不符，已停止连接。',
@@ -165,7 +171,18 @@ export function accounts(coda) {
         return data;
       };
       check(session);
-      const result = await operation(s, get);
+      const probe = async url => {
+        check(session);
+        if (!s.videoNode || !url.startsWith(s.base + '/play/video/'))
+          throw coda.sources.error('invalid-argument', '播放地址无效。');
+        const response = await coda.net.fetch(url, {
+          method: 'GET', headers: { Range: 'bytes=0-0' }, userAgent: 'Coda Android',
+          cookies: false, redirect: 'manual', timeout: 1800
+        });
+        check(session);
+        return response;
+      };
+      const result = await operation(s, get, probe);
       check(session);
       return result;
     } catch (e) {

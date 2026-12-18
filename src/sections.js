@@ -72,7 +72,11 @@ export function recentReads() {
     if (entries.size >= 24) entries.delete(entries.keys().next().value);
     const entry = { until: Infinity };
     entry.value = Promise.resolve().then(load).then(value => {
-      entry.until = Date.now() + ttl;
+      // Full favorite collections can be very large. Share their outstanding
+      // read without retaining thousands of mapped items in QuickJS.
+      if (Array.isArray(value) && value.length > 500 && entries.get(key) === entry)
+        entries.delete(key);
+      else entry.until = Date.now() + ttl;
       return value;
     }, error => {
       if (entries.get(key) === entry) entries.delete(key);

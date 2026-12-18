@@ -2,6 +2,39 @@
 
 本次只修改插件仓库。Android 以实际插件加载器、JS 运行时、网络策略和播放器实现为准。下表区分已运行的测试与静态核对。
 
+## 1.0.4 原片读取与重复请求
+
+### 播放器差异
+
+- [Emby Roku 的播放实现](https://github.com/MediaBrowser/Emby.Roku/blob/0908e13f68433284c1b411f094a1be62cf781ec4/source/GeneralMetadata.brs#L1090-L1185)会选取媒体版本并用 `/Videos/{id}/stream` 读取静态视频。[Emby 视频流文档](https://dev.emby.media/doc/restapi/Video-Streaming.html)也提供带容器扩展名的路径。插件优先使用服务器签发的有效地址。没有这类地址但允许直接读取服务器本地文件时，原片使用 `/Videos`，音乐和请求音频转码使用 `/Audio`。远端存储仍须通过服务器的播放授权。
+- [OpenEmby TV 的 Android 播放器](https://github.com/shareven/openemby_tv/blob/d2c2e642b4bbc23372ebea988ea461120ad52154/app/src/main/java/com/xxxx/emby_tv/ui/PlayerScreen.kt#L559-L581)能设置 ExoPlayer 的起播、重缓冲时间和目标字节数。[Hills 的公开说明](https://play.google.com/store/apps/details?id=com.mountains.hills)列出 mpv、ExoPlayer、预加载、磁盘缓存和多线路，无法由此确认它对同一个视频并发下载分片。
+- 核对 Android 仓库 `29573e8` 的 `PlaybackService`、`PluginAudio`、`PluginMedia`、`PluginByteRanges`、`QueuePrefetcher`、`PluginNetwork`、`ScriptRequestPolicy` 和 `coda-host.js`。插件不能控制 ExoPlayer 的缓冲阈值，也不能把脚本并发取回的字节交给原生播放器。队列可以独立解析下一项。资源解析与媒体读取超时可能同时出现，不能从时间接近推断因果。源码为构建 12，反馈来自构建 13，未将二者视为相同 APK。
+
+### 两个普通账号的短片段对照
+
+使用插件开发包与 Node 网络适配器。只对照相同原片的少量范围响应，逐组核对长度、偏移和字节摘要。下面数字受线路、代理、缓存及请求顺序影响。没有在远端拉取整部影片，不能据此推断用户手机的持续播放表现。
+
+| 测试 | 结果 |
+| --- | --- |
+| 服务一，约 1.63 Mbps 的 MP4 | 同一段 1 MiB，连续请求 1.373 秒，随后四次 256 KiB 共 3.587 秒。另一个样本返回 403，未确认原因 |
+| 服务二，约 2.67 Mbps 的 MKV | 向播放票据发 HEAD 得到 200，请求第一个字节得到 302。启用节点定位后实测定位用时 103 毫秒，目标为已允许的同级 HTTPS 节点，主机名以外的播放地址内容相同 |
+| 服务二，四次 256 KiB | 第一组先走节点 1.257 秒，经入口 1.414 秒。另一偏移先经入口 1.319 秒，走节点 0.589 秒。每组入口跳转 4 次，直达跳转 0 次。各组时间均未加一次性定位耗时 |
+| 服务二，一次 1 MiB | 经入口 0.663 秒，直达 0.462 秒，内容一致 |
+| 账号与数据 | 服务一登出 204，服务二标准登出返回 404，后者无法确认远端撤销。测试进程已关闭。没有把用户登录信息、播放地址、影片或原始日志提交到仓库 |
+
+自动模式在 1.0.3 的码率条件上增加播放信息请求耗时判断。以 1.63 Mbps 为例，每个 256 KiB 窗口约含 1.29 秒内容，若取得播放信息超过约 0.64 秒，就倾向于连续读取。播放信息与媒体可能分属不同主机，延迟只是估计值，手动选择始终优先。节点定位独立于读取方式，默认关闭。仅对已验证的 `/play/video/` 地址发送一次不携带登录头和 Cookie 的 `Range: bytes=0-0` 请求。服务器忽略范围时仍受宿主响应上限和超时约束。
+
+### 发布包验证
+
+| 测试 | 结果 |
+| --- | --- |
+| 自动化 | 66 项通过。含读取选择、原片码率、登录隔离、播放授权、目录合并、节点规则、过期请求与失败重试 |
+| Android 脚本与界面 | 只读仓库的 QuickJS 和 `coda-host.js` 模拟调用 16 次通过，覆盖已授权跳转和音质菜单无重复请求。Chromium 配合 `coda-page.js` 的三种屏幕尺寸通过 |
+| Emby Server 4.10.3.0 | 隔离回环环境、HTTP、临时普通用户、合成媒体。通过 Android 脚本测试 30 次调用。登录、恢复、搜索、收藏、歌单和登出通过。确认 MP4 走 `/Videos/{id}/stream.mp4`，MP3、FLAC 直出和 MP4 都返回 206，跳至第 87 秒后解出非静音音频。WMA 和 MP4 请求 MP3 转码均返回 200，未验证转码拖动 |
+| 持续读取 | `npm run test:stream` 用两个版本的元数据，选中实际生成的 100 秒 H.264 + AAC MP4。模拟 4 Mbps、每次等待 90 毫秒、中途一次 2 秒停顿。72 次范围响应合计约 18.6 MB，47.1 秒内 FFmpeg 解码 100 秒音频，另测第 87 秒跳转通过 |
+
+持续测试用 Node 模拟 Android 分段大小，逐段校验内容。没有运行完整 Media3 和真机播放器。单一高码率原片、没有转码权限、代理卡顿或首轨无法解码时，插件不能保证播放流畅。当前验证没有覆盖真实 Emby Connect 云登录。
+
 ## 1.0.3 连续读取、播放地址和剧集
 
 Android 的 `PluginAudio` 把 `boundedRanges` 同时用于探测和播放。读完起播缓存后，`PluginRangeDataSource.openWindow` 先关闭当前窗口，再发起最多 256 KiB 的下一次请求。关闭该选项后，`QishuiStreamDataSource.upstream` 对普通插件地址直接使用 Media3 的 OkHttp 数据源。实际请求长度仍由播放器、缓存和服务器决定。插件无法单独指定探测块大小、播放器缓冲区或并发连接数。
@@ -125,6 +158,8 @@ Android API 36 x86_64 模拟器运行 [Probe.kt](test/Probe.kt)，直接编入�
 npm ci
 npm run build
 npm test
+# 装有 FFmpeg、libx264 时可运行持续读取和跳转测试
+npm run test:stream
 sha256sum -c SHA256SUMS
 ```
 

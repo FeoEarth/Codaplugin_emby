@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { identifier, itemKey, itemId, label, query } from './api.js';
 import { SECTION_SIZE, recentReads, sectionCards, sectionId, sectionShelves } from './sections.js';
+import { fileRate, rateLabel } from './transfer.js';
 
 const FIELDS = 'ChildCount,Overview,DateCreated';
 const MUSIC = { IncludeItemTypes: 'Audio' };
@@ -45,9 +46,10 @@ function song(s, row) {
   const series = label(row.SeriesName);
   const album = label(row.Album);
   const ms = Math.round(Number(row.RunTimeTicks) / 10000);
+  const rate = video && s.video !== 'audio' && rateLabel(fileRate(row, ms));
   return {
     id: itemKey(s, 't', row.Id),
-    title: (video ? '【视频】' : '') + (title || '未命名'),
+    title: (video ? '【视频】' : '') + (title || '未命名') + (rate ? ' · 原片约 ' + rate : ''),
     artists: artists.length ? artists : [{ name: series || (video ? 'Emby 视频' : '未知歌手') }],
     album: album ? { name: album, id: !video && identifier(row.AlbumId) ?
       itemKey(s, 'album', row.AlbumId) : undefined } : series || undefined,
@@ -146,7 +148,9 @@ export function library(coda, use) {
       const params = {
         ...(inPlaylist ? {} : { Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }),
         ...(endpoint === path ? {} : { UserId: s.uid }),
-        Fields: map === song || map === libraryEntry ? 'DateCreated' : FIELDS, ...LIGHT,
+        Fields: map === song || map === libraryEntry
+          ? (filters.IncludeItemTypes === 'Audio' || s.video === 'audio' ? 'DateCreated' : 'DateCreated,Size')
+          : map === series ? 'ChildCount,DateCreated' : FIELDS, ...LIGHT,
         ...(filters.IsFavorite ? { EnableUserData: true } : {}),
         ...filters, StartIndex: start, Limit: size
       };
@@ -248,8 +252,9 @@ export function library(coda, use) {
 
     function shows(item, offset, limit) {
       const { parent } = section(item);
-      return page(series, { IncludeItemTypes: 'Series', ...NEW,
-        ParentId: parent === 'all' ? undefined : parent }, limit, offset);
+      return memo('shows:' + parent + ':' + offset + ':' + limit, () =>
+        page(series, { IncludeItemTypes: 'Series', ...NEW,
+          ParentId: parent === 'all' ? undefined : parent }, limit, offset));
     }
 
     function block(item, index) {
@@ -342,9 +347,10 @@ export function library(coda, use) {
         const [views, lists] = await Promise.all([db.views(), db.memo('lists', () => db.all(playlist, PLAYLISTS))]);
         return [...views, ...lists];
       }),
-      getLikedSongs: read(db => db.all(song, { ...TRACKS, IsFavorite: true })),
-      getUserAlbums: read(db => db.all(album, { ...ALBUMS, IsFavorite: true })),
-      getFollowedArtists: read(db => db.all(artist, { ...MUSIC, IsFavorite: true }, '/Artists'))
+      getLikedSongs: read(db => db.memo('liked', () => db.all(song, { ...TRACKS, IsFavorite: true }))),
+      getUserAlbums: read(db => db.memo('albums', () => db.all(album, { ...ALBUMS, IsFavorite: true }))),
+      getFollowedArtists: read(db => db.memo('artists', () =>
+        db.all(artist, { ...MUSIC, IsFavorite: true }, '/Artists')))
     },
     'catalog@1': {
       getPlaylistDetail: read(async (db, item, limit, offset) => {

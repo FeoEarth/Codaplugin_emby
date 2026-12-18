@@ -18,7 +18,8 @@ const temp = mkdtempSync('node_modules/quickjs-');
 const binary = join(temp, 'runner');
 const live = process.env.EMBY_TEST_URL;
 const login = live ? { mode: 'manual', address: live, allowHttp: true,
-  name: process.env.EMBY_TEST_USER, password: process.env.EMBY_TEST_PASSWORD || '' } : user;
+  name: process.env.EMBY_TEST_USER, password: process.env.EMBY_TEST_PASSWORD || '' } :
+  { ...user, address: 'https://tv.example.test:8920/proxy/' };
 if (live) {
   assert.ok(login.name && serverAddress(live));
   assert.ok(/^https?:\/\/127\.0\.0\.1:\d+\//.test(live), 'Use a disposable loopback fixture');
@@ -32,7 +33,7 @@ try {
     '-lm', '-pthread', '-o', binary]);
   child = spawn(binary, [], { env: {}, stdio: ['pipe', 'pipe', 'inherit'] });
   const stdout = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  let completed, registration, signedIn = false, invocation = 0;
+  let completed, registration, signedIn = false, invocation = 0, lookups = 0, probes = 0;
   const replies = [];
   const send = line => child.stdin.write(line + '\n');
   const bytes = x => typeof x === 'string' ? Buffer.from(x) : Buffer.from(x.base64, 'base64');
@@ -65,12 +66,21 @@ try {
       return { status: r.status, headers: Object.fromEntries(r.headers),
         body: Buffer.from(await r.arrayBuffer()).toString('base64') };
     }
+    if (opts.headers.Range) {
+      assert.equal(url.pathname, '/proxy/emby/play/video/opaque-60');
+      assert.equal(opts.method, 'GET');
+      assert.equal(opts.userAgent, 'Coda Android');
+      assert.deepEqual(opts.headers, { Range: 'bytes=0-0' });
+      probes++;
+      return { status: 302, headers: { location: url.href.replace('tv.example.test', 'edge.example.test') }, body: '' };
+    }
     const data = demo(url);
     return { status: typeof data === 'number' ? data : 200, headers: {},
       body: Buffer.from(JSON.stringify(data)).toString('base64') };
   }
 
   function demo(url) {
+    if (url.pathname.endsWith('/PlaybackInfo')) lookups++;
     if (url.pathname.endsWith('/Items/60/PlaybackInfo')) return trackInfo('mkv', 'aac', {
       ItemId: '60', Size: 154500000, SupportsDirectStream: true, SupportsTranscoding: false,
       DirectStreamUrl: '/play/video/opaque-60?api_key=sample%2Btoken%3D'
@@ -163,6 +173,18 @@ try {
     assert.equal(new URL(continuous.url).pathname, '/proxy/emby/play/video/opaque-60');
     assert.equal(continuous.boundedRanges, undefined);
     assert.equal(continuous.size, 154500000);
+    const before = lookups;
+    const [tier] = await call('playback.audio', 'qualityOptions', last.songs[0]);
+    assert.match(tier.title, /10\.3 Mbps · 连续/);
+    assert.equal(lookups, before);
+    assert.doesNotMatch(JSON.stringify(tier), /opaque|api_key/);
+    assert.equal(probes, 0);
+    await call('auth', 'restoreSession', { ...signed.credentials, videoNode: 'edge.example.test' });
+    const accelerated = await call('playback.audio', 'getAudioSource', last.songs[0], 'standard');
+    assert.equal(probes, 1);
+    assert.equal(new URL(accelerated.url).hostname, 'edge.example.test');
+    assert.equal(new URL(accelerated.url).search, new URL(continuous.url).search);
+    await call('auth', 'restoreSession', signed.credentials);
   }
   if (live) {
     const views = await call('library', 'getUserPlaylists');

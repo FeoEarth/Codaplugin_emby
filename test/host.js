@@ -46,6 +46,7 @@ export function host(handler = standard, actions = [user], platform = 'android')
         const url = new URL(raw);
         requests.push({ url, init });
         const data = await handler(url, init);
+        if (data instanceof Response) return data;
         const status = typeof data === 'number' ? data : 200;
         return { ok: status < 300, status, json: async () => data };
       }

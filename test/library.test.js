@@ -169,7 +169,10 @@ const videoInfo = trackInfo('mp4', 'aac', { DefaultAudioStreamIndex: 2,
 
 test('video auto mode preserves native seeking, audio-only mode requests the server-selected audio track', async () => {
   const direct = await resolveAudio(videoInfo, { video: true });
-  assert.equal(direct.url.pathname, '/proxy/emby/Audio/5/stream.mp4');
+  assert.equal(direct.url.pathname, '/proxy/emby/Videos/5/stream.mp4');
+  assert.equal(direct.url.searchParams.get('MediaSourceId'), 'mediasource_4');
+  assert.equal(direct.url.searchParams.get('PlaySessionId'), 'play123');
+  assert.equal(direct.url.searchParams.get('EnableRemoteMedia'), 'false');
   assert.equal(direct.audio.bitrate, 256000);
   assert.equal(direct.url.searchParams.get('Static'), 'true');
   const { url, audio } = await resolveAudio(videoInfo, { video: true, audioOnly: true });
@@ -289,7 +292,7 @@ test('rejects a foreign, malformed, mixed-session or mismatched grant without fo
     grant + '&UserId=wrong', grant + '&target=https://hostile.test', grant + '#fragment']) {
     const { url } = await resolveAudio(restrictedVideo({ DirectStreamUrl }), { video: true });
     assert.equal(url.origin, 'https://music.test:8920');
-    assert.equal(url.pathname, '/proxy/emby/Audio/5/stream.mkv');
+    assert.equal(url.pathname, '/proxy/emby/Videos/5/stream.mkv');
     assert.equal(url.searchParams.get('api_key'), 'sample+token=');
     assert.equal(url.searchParams.get('PlaySessionId'), 'play123');
     assert.equal(url.searchParams.has('target'), false);

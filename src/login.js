@@ -48,9 +48,13 @@
     '<label class="check" id="video"><input type="checkbox" id="audio"><span>听视频时只传音频',
     '<p>默认直出可能传输完整视频。只传音频可省流量，但依赖服务器转码，可能无法播放或拖动。</p></span></label>',
     '<div id="transport" hidden><label for="read">原片读取方式</label><select id="read" aria-describedby="readHint">',
-    '<option value="auto">自动（按原片码率选择）</option><option value="continuous">连续读取</option>',
+    '<option value="auto">自动（参考码率和延迟）</option><option value="continuous">连续读取</option>',
     '<option value="ranges">分段读取</option></select>',
-    '<p id="readHint">频繁缓冲时试连续读取。起播超时时试分段读取。</p></div>',
+    '<p id="readHint">频繁缓冲时试连续读取。起播超时时试分段读取。</p>',
+    '<details id="nodeBox" style="margin-top:12px;font-size:14px"><summary>减少播放跳转（实验）</summary>',
+    '<label for="node">信任的 HTTPS 播放节点（可选）</label>',
+    '<input id="node" dir="ltr" maxlength="253" autocapitalize="none" spellcheck="false" placeholder="edge.example.com">',
+    '<p>仅当服务器跳转到同级域名时使用。可填完整节点域名或 *.example.com。节点会收到含会话令牌的播放地址。不确定请留空。</p></details></div>',
     '<p id="trust">只连接可信服务。播放地址可能包含会话令牌，并按服务器指示跳转到媒体节点。</p>',
     '<p id="error" role="alert"></p><button id="submit" type="submit"></button>',
     '</fieldset></form><section id="policy" hidden aria-labelledby="policyTitle">',
@@ -80,6 +84,8 @@
       mode === 'manual' ? el('address').value.trim() : '';
     el('chosen').textContent = mode === 'choose' ? address : '';
     const insecure = /^http:/i.test(address);
+    el('node').value = '';
+    el('nodeBox').open = false;
     el('trust').hidden = mode === 'connect';
     el('http').hidden = !insecure;
     el('allow').required = insecure;
@@ -153,7 +159,8 @@
       mode, address: el('address').value.trim(), name: el('name').value.trim(),
       password: el('password').value, index: el('server').selectedIndex,
       allowHttp: el('allow').checked, audioOnly: el('audio').checked,
-      videoRead: el('transport').hidden ? 'auto' : el('read').value
+      videoRead: el('transport').hidden ? 'auto' : el('read').value,
+      videoNode: el('transport').hidden ? '' : el('node').value.trim()
     });
   };
   window.addEventListener('coda:dismiss', () => { closed = true; finish(null); });

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { identifier, itemId, query } from './api.js';
+import { fileRate, playbackNode, rateLabel, useWindows, windowBits } from './transfer.js';
 
 function tier(codec, stream, bitrate) {
   if (['flac', 'alac', 'pcm_s16le', 'pcm_s24le'].includes(codec)) {
@@ -71,34 +72,24 @@ function originalVideoUrl(s, id, source, playSession, format) {
     if (new URLSearchParams('api_key=' + ticket[2]).get('api_key') !== s.accessToken) return;
     return s.base + '/play/video/' + ticket[1] + query({ api_key: s.accessToken });
   }
-  const match = /^\/?(?:emby\/)?(videos\/([\w-]+)\/original\.([a-z0-9]+))\?([^?]+)$/i.exec(relative);
-  if (!match || match[2] !== id || match[3].toLowerCase() !== format) return;
+  const match = /^\/?(?:emby\/)?(videos\/([\w-]+)\/(original|stream)(?:\.([a-z0-9]+))?)\?([^?]+)$/i.exec(relative);
+  if (!match || match[2] !== id || (match[4] && match[4].toLowerCase() !== format)) return;
+  const stream = match[3].toLowerCase() === 'stream';
+  if (!stream && !match[4]) return;
   const expected = new Map([
     ['deviceid', s.deviceId], ['mediasourceid', String(source.Id)], ['playsessionid', playSession],
     ['api_key', s.accessToken], ['userid', s.uid], ['static', 'true']
   ]);
   const seen = new Set();
-  for (const [name, value] of new URLSearchParams(match[4])) {
+  for (const [name, value] of new URLSearchParams(match[5])) {
     const key = name.toLowerCase();
     if (seen.has(key) || expected.get(key) !== value) return;
     seen.add(key);
   }
-  if (!seen.has('mediasourceid') || !seen.has('playsessionid')) return;
-  const url = s.base + '/' + match[1] + '?' + match[4];
+  if (!seen.has('mediasourceid') || !seen.has('playsessionid') || (stream && !seen.has('static'))) return;
+  const url = s.base + '/' + match[1] + '?' + match[5];
   if (seen.has('api_key')) return url;
   if (source.AddApiKeyToDirectStreamUrl === true) return url + '&api_key=' + encodeURIComponent(s.accessToken);
-}
-
-// Keep only outstanding requests. Repeated native probes must be able to
-// acquire a new grant after rejection, even if the old URL still looks valid.
-function playbackInfo(pending, s, get, id, refresh) {
-  let calls = pending.get(s);
-  if (!calls) pending.set(s, calls = new Map());
-  if (!refresh && calls.has(id)) return calls.get(id);
-  const request = get('/Items/' + id + '/PlaybackInfo', { UserId: s.uid })
-    .finally(() => { if (calls.get(id) === request) calls.delete(id); });
-  calls.set(id, request);
-  return request;
 }
 
 // Android PlaybackDuration.matches rejects another cut of the same film
@@ -110,6 +101,20 @@ function matchesDuration(expected, actual) {
   return Math.abs(expected - actual) <= tolerance;
 }
 
+const rateOf = choice => fileRate(choice.source, choice.durationMs) || Infinity;
+
+function lighterVersion(choice) {
+  if (rateOf(choice) > windowBits) return false;
+  // A typical variable-size AAC sample table uses four bytes per 1024
+  // samples. If even that table may exhaust the native probe, keep the
+  // Matroska preference. This estimate never rejects the sole edition.
+  if (choice.codec === 'aac' && ['mp4', 'm4v', 'mov'].includes(choice.container)) {
+    const frequency = choice.stream.SampleRate > 0 ? choice.stream.SampleRate : 44100;
+    return choice.durationMs / 1000 * frequency / 1024 * 4 <= 132 * 1024;
+  }
+  return true;
+}
+
 function versionOrder(a, b, android, duration) {
   if (android && a.video && b.video) {
     const match = Number(matchesDuration(duration, b.durationMs)) - Number(matchesDuration(duration, a.durationMs));
@@ -117,20 +122,23 @@ function versionOrder(a, b, android, duration) {
   }
   if (a.rank !== b.rank || !a.video || !b.video) return a.rank - b.rank;
   if (android && a.direct && b.direct) {
+    // A low-rate alternative can make direct playback possible when the
+    // server has disabled transcoding. Avoid giving an equally compatible
+    // 4K edition priority just because it happens to be in Matroska.
+    const preferred = Number(lighterVersion(b)) - Number(lighterVersion(a));
+    if (preferred) return preferred;
     // An MP4's sample tables may exceed Android's probe budget. Matroska
     // usually carries track metadata and duration in its opening elements.
     const compact = v => v.container === 'mkv' || v.container === 'webm';
     if (compact(a) !== compact(b)) return compact(a) ? -1 : 1;
   }
-  // An original video carries the entire picture. For otherwise equivalent
-  // editions prefer the smaller transfer, preserving server order on ties.
-  const bytes = m => m.source.Size > 0 ? m.source.Size : Number.MAX_SAFE_INTEGER;
-  return bytes(a) - bytes(b);
+  return rateOf(a) === rateOf(b) ? 0 : rateOf(a) - rateOf(b);
 }
 
-async function selectSource(coda, pending, s, get, song) {
-  const id = itemId(coda, s, song, 't');
-  const info = await playbackInfo(pending, s, get, id, song.refreshAudio === true);
+async function selectSource(coda, s, get, song, id) {
+  const start = Date.now();
+  const info = await get('/Items/' + id + '/PlaybackInfo', { UserId: s.uid });
+  const lookupMs = Math.max(0, Date.now() - start);
   if (info.ErrorCode) throw coda.sources.error('rejected', 'Emby 拒绝了播放请求，请检查账号权限。');
   if (!Array.isArray(info.MediaSources))
     throw coda.sources.error('invalid-response', 'Emby 没有返回媒体源列表。');
@@ -154,15 +162,67 @@ async function selectSource(coda, pending, s, get, song) {
   // window covers less than one second, prefer Media3's normal continuous
   // reads. Use the whole container's rate, never just the audio track's.
   if (video && metadata.size && android && s.base.startsWith('https://')) {
-    const lowRate = metadata.size / durationMs * 1000 <= 256 * 1024;
-    if (s.videoRead === 'ranges' || (s.videoRead !== 'continuous' && lowRate))
+    if (s.videoRead === 'ranges' || (s.videoRead !== 'continuous' && useWindows(rateOf(choice), lookupMs)))
       metadata.boundedRanges = true;
   }
-  return { id, source, stream, direct, video, url: choice.url, playSession, metadata };
+  const parts = [title, format.toUpperCase()];
+  if (direct && video && android) {
+    const tracks = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
+    const first = codecOf(tracks.find(t => t.Type === 'Audio' && !t.IsExternal));
+    if (portable.includes(first) || ['ac3', 'eac3', 'dts', 'truehd'].includes(first))
+      parts.push('首轨 ' + first.toUpperCase());
+    const rate = rateLabel(rateOf(choice));
+    if (rate) parts.push('原片约 ' + rate);
+    parts.push(metadata.boundedRanges ? '分段' : '连续');
+  }
+  const option = { title: parts.join(' · '), quality };
+  return { id, source, stream, direct, video, url: choice.url, playSession, metadata, option };
+}
+
+// Some ticket services return 200 to HEAD but redirect the player's GET.
+// Request one byte without following the hop. Use native routing on a miss.
+async function locate(coda, s, probe, grant) {
+  let response;
+  try {
+    response = await probe(grant);
+  } catch (e) {
+    if (['network', 'timeout'].includes(e.code)) return;
+    throw e;
+  }
+  if (response.status === 429) throw coda.sources.error('rate-limited', '服务器繁忙，请稍后重试。');
+  if (response.status === 401 || response.status === 403)
+    throw coda.sources.error('forbidden', '服务器拒绝读取此媒体。');
+  if ([301, 302, 307, 308].includes(response.status))
+    return playbackNode(s.base, s.videoNode, grant, response.headers.get('location'));
 }
 
 export function playback(coda, use) {
-  const pending = new WeakMap();
+  // The Android quality sheet may open while the current stream is still
+  // buffering. Keep only the display strings after resolution. Every new
+  // playback (including a retry) must obtain a fresh grant.
+  const sessions = new WeakMap();
+  function resolve(s, get, song, displayOnly = false) {
+    const id = itemId(coda, s, song, 't');
+    const key = [id, !!song.data?.video, song.durationMs].join(':');
+    let session = sessions.get(s);
+    if (!session) sessions.set(s, session = { pending: new Map(), labels: new Map() });
+    const { pending, labels } = session;
+    if (!song.refreshAudio) {
+      if (pending.has(key)) return pending.get(key);
+      const label = labels.get(key);
+      if (displayOnly && label && Date.now() < label.until) return label;
+    }
+    labels.delete(key);
+    const task = selectSource(coda, s, get, song, id).then(result => {
+      if (pending.get(key) === task) {
+        if (labels.size >= 24) labels.delete(labels.keys().next().value);
+        labels.set(key, { until: Date.now() + 120000, option: result.option });
+      }
+      return result;
+    }).finally(() => { if (pending.get(key) === task) pending.delete(key); });
+    pending.set(key, task);
+    return task;
+  }
   return {
     namesOwnTiers: true,
     // Android checks these even if a user has enabled generic plugin downloads.
@@ -170,22 +230,23 @@ export function playback(coda, use) {
     timeoutMs: 30000,
     qualityOptions(song) {
       return use(async (s, get) => {
-        const { metadata, direct, video, source } = await selectSource(coda, pending, s, get, song);
-        const parts = [metadata.title, metadata.format.toUpperCase()];
-        if (direct && video && coda.device.platform === 'android') {
-          const tracks = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
-          const first = codecOf(tracks.find(t => t.Type === 'Audio' && !t.IsExternal));
-          if (portable.includes(first) || ['ac3', 'eac3', 'dts', 'truehd'].includes(first))
-            parts.push('首轨 ' + first.toUpperCase());
-          parts.push(metadata.boundedRanges ? '分段' : '连续');
-        }
-        return [{ title: parts.join(' · '), quality: metadata.quality }];
+        const { option } = await resolve(s, get, song, true);
+        return [{ ...option }];
       });
     },
     getAudioSource(song) {
-      return use(async (s, get) => {
-        const { id, source, stream, direct, url: grant, playSession, metadata } = await selectSource(coda, pending, s, get, song);
-        if (grant) return { url: grant, ...metadata };
+      return use(async (s, get, probe) => {
+        const choice = await resolve(s, get, song);
+        const { id, source, stream, direct, video, url: grant, playSession, metadata } = choice;
+        if (grant) {
+          if (s.videoNode && !song.refreshAudio && coda.device.platform === 'android' &&
+              grant.startsWith('https://') && grant.startsWith(s.base + '/play/video/')) {
+            if (!choice.node) choice.node = locate(coda, s, probe, grant);
+            const node = await choice.node;
+            if (node) return { url: node, ...metadata, title: metadata.title + ' · 节点直达' };
+          }
+          return { url: grant, ...metadata };
+        }
         const params = {
           UserId: s.uid, DeviceId: s.deviceId, MediaSourceId: source.Id,
           PlaySessionId: playSession || coda.codec.hex.encode(coda.crypto.randomBytes(16)),
@@ -197,7 +258,8 @@ export function playback(coda, use) {
         });
         // AudioSource v1 exposes no arbitrary HTTP headers. Never put a
         // playback URL with api_key in song.data, a log or a cover.
-        const url = s.base + '/Audio/' + id + '/stream.' + metadata.format +
+        const route = direct && video ? '/Videos/' : '/Audio/';
+        const url = s.base + route + id + '/stream.' + metadata.format +
           query({ ...params, api_key: s.accessToken });
         return { url, ...metadata };
       });

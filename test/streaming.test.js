@@ -169,7 +169,7 @@ test('the Android quality label describes the first embedded track and chosen tr
   for (const [videoRead, label] of [['ranges', '分段'], ['continuous', '连续']]) {
     const { h, item } = await session(info, { videoRead });
     const options = await h.audio.qualityOptions(item);
-    assert.equal(options[0].title, '视频原声 · MKV · 首轨 EAC3 · ' + label);
+    assert.equal(options[0].title, '视频原声 · MKV · 首轨 EAC3 · 原片约 10.3 Mbps · ' + label);
     assert.doesNotMatch(JSON.stringify(options), /ticket|api_key/);
   }
 });
