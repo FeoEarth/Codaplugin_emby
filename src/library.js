@@ -1,0 +1,272 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import { identifier, itemKey, itemId, label, query } from './api.js';
+
+const FIELDS = 'ChildCount,Overview,DateCreated';
+const MUSIC = { IncludeItemTypes: 'Audio' };
+const VIDEO = { IsFolder: false, MediaTypes: 'Video' };
+const TRACKS = { IsFolder: false, MediaTypes: 'Audio,Video' };
+const ALBUMS = { IncludeItemTypes: 'MusicAlbum' };
+const PLAYLISTS = { IncludeItemTypes: 'Playlist' };
+const NEW = { SortBy: 'DateCreated,SortName', SortOrder: 'Descending' };
+const ORDER = { SortBy: 'ParentIndexNumber,IndexNumber,SortName' };
+const PAGE_SIZE = 200;
+
+function cover(s, row) {
+  const own = row.ImageTags?.Primary;
+  const id = identifier(own ? row.Id : row.AlbumId);
+  const tag = identifier(own || row.AlbumPrimaryImageTag);
+  // Artwork URLs can be stored in the library. Never attach a bearer token.
+  if (id && tag) return s.base + '/Items/' + id + '/Images/Primary' +
+    query({ MaxWidth: 600, Tag: tag, codaScope: s.userid });
+}
+
+function credits(s, row) {
+  const artists = row.ArtistItems?.length ? row.ArtistItems : row.AlbumArtists;
+  if (Array.isArray(artists) && artists.length) return artists.map(artist => ({
+    name: label(artist.Name),
+    id: identifier(artist.Id) ? itemKey(s, 'artist', artist.Id) : undefined
+  })).filter(artist => artist.name);
+  const names = Array.isArray(row.Artists) ? row.Artists : [row.AlbumArtist];
+  return names.map(label).filter(Boolean).map(name => ({ name }));
+}
+
+function song(s, row) {
+  const video = row.MediaType === 'Video' || ['Video', 'Movie', 'Episode', 'MusicVideo', 'Trailer'].includes(row.Type);
+  if (!video && row.MediaType !== 'Audio' && row.Type !== 'Audio') return null;
+  const artists = credits(s, row);
+  const title = label(row.Name);
+  const series = label(row.SeriesName);
+  const album = label(row.Album);
+  const ms = Math.round(Number(row.RunTimeTicks) / 10000);
+  return {
+    id: itemKey(s, 't', row.Id),
+    title: (video ? '【视频】' : '') + (title || '未命名'),
+    artists: artists.length ? artists : [{ name: series || (video ? 'Emby 视频' : '未知歌手') }],
+    album: album ? { name: album, id: !video && identifier(row.AlbumId) ?
+      itemKey(s, 'album', row.AlbumId) : undefined } : series || undefined,
+    durationMs: ms > 0 && Number.isSafeInteger(ms) ? ms : undefined,
+    coverUrl: cover(s, row),
+    data: { video }
+  };
+}
+
+function album(s, row) {
+  const date = Date.parse(row.PremiereDate || '');
+  return {
+    id: itemKey(s, 'album', row.Id), title: label(row.Name),
+    artists: credits(s, row), coverUrl: cover(s, row), trackCount: row.ChildCount,
+    description: label(row.Overview), releaseDate: Number.isFinite(date) ? date : undefined
+  };
+}
+
+function artist(s, row) {
+  return {
+    id: itemKey(s, 'artist', row.Id), name: label(row.Name), coverUrl: cover(s, row),
+    description: label(row.Overview), songCount: row.SongCount, albumCount: row.AlbumCount
+  };
+}
+
+function playlist(s, row) {
+  return {
+    id: itemKey(s, 'list', row.Id), title: label(row.Name), trackCount: row.ChildCount,
+    coverUrl: cover(s, row), description: label(row.Overview), isOwned: false, isSubscribed: true
+  };
+}
+
+// Synthetic lists only carry IDs. Requests derive their parents and filters here,
+// never from a URL, an Emby file path or arbitrary opaque data in a saved queue.
+function libraryViews(s, views) {
+  const lists = [];
+  for (const view of views) {
+    const type = view.CollectionType?.toLowerCase();
+    if (!identifier(view.Id) || ['playlists', 'boxsets', 'photos', 'livetv', 'books'].includes(type)) continue;
+    const kind = type === 'music' ? 'music' :
+      ['movies', 'tvshows', 'musicvideos', 'homevideos', 'videos'].includes(type) ? 'video' : 'mixed';
+    lists.push({
+      id: itemKey(s, kind, view.Id),
+      title: (kind === 'video' ? '听视频 · ' : kind === 'music' ? '音乐库 · ' : '媒体库 · ') + label(view.Name),
+      coverUrl: cover(s, view), isOwned: false, isSubscribed: true
+    });
+  }
+  if (!lists.some(x => x.id.includes('.music.')))
+    lists.unshift({ id: itemKey(s, 'music', 'all'), title: '全部音乐', isOwned: false });
+  if (!lists.some(x => x.id.includes('.video.')))
+    lists.push({ id: itemKey(s, 'video', 'all'), title: '听视频', isOwned: false });
+  return lists;
+}
+
+function limitOf(limit) {
+  return Number.isSafeInteger(limit) && limit > 0 ? Math.min(limit, PAGE_SIZE) : PAGE_SIZE;
+}
+
+export function library(coda, use) {
+  const android = coda.device.platform === 'android';
+
+  // All endpoints run as the selected ordinary user. Album/artist and playlist
+  // details have different pagination contracts in Android's v1 adapter.
+  function client(s, get) {
+    const user = '/Users/' + s.uid;
+    const path = user + '/Items';
+    const fail = () => { throw coda.sources.error('invalid-response', 'Emby 返回的列表或条目标识无效。'); };
+
+    async function page(map, filters, limit, offset = 0, endpoint = path) {
+      const size = limitOf(limit);
+      const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0;
+      const inPlaylist = endpoint.startsWith('/Playlists/');
+      const data = await get(endpoint, {
+        ...(inPlaylist ? {} : { Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }),
+        ...(endpoint === path ? {} : { UserId: s.uid }),
+        Fields: map === song ? 'DateCreated' : FIELDS,
+        ...filters, StartIndex: start, Limit: size
+      });
+      if (!Array.isArray(data.Items)) fail();
+      const rows = data.Items;
+      const total = Number.isSafeInteger(data.TotalRecordCount) && data.TotalRecordCount >= 0 ?
+        data.TotalRecordCount : undefined;
+      const end = start + rows.length;
+      const items = [];
+      for (const row of rows) {
+        if (!identifier(row?.Id) || (row.ServerId && row.ServerId !== s.serverId)) fail();
+        const item = map(s, row);
+        if (item) items.push(item);
+      }
+      return { items, total, hasMore: !!rows.length && (total == null ? rows.length >= size : end < total),
+        nextOffset: end };
+    }
+
+    async function all(map, filters, endpoint) {
+      const items = [];
+      let offset = 0;
+      // Some servers cap Limit. Always advance by the actual number of Emby rows.
+      for (let n = 0; n < 500; n++) {
+        const batch = await page(map, filters, PAGE_SIZE, offset, endpoint);
+        items.push(...batch.items);
+        if (!batch.hasMore) return items;
+        offset = batch.nextOffset;
+      }
+      throw coda.sources.error('unavailable', '列表过大，请缩小搜索范围。');
+    }
+
+    async function detail(item, kind, map) {
+      const id = itemId(coda, s, item, kind);
+      const row = await get(path + '/' + id);
+      if (identifier(row.Id) !== id || row.ServerId && row.ServerId !== s.serverId) fail();
+      return map(s, row);
+    }
+
+    async function collection(filters, endpoint, limit, offset = 0) {
+      if (!android) return { songs: await all(song, filters, endpoint) };
+      const { items, hasMore, total } = await page(song, filters, limit, offset, endpoint);
+      return { songs: items, hasMore, total, offset };
+    }
+
+    async function views() {
+      const result = await get(user + '/Views');
+      if (!Array.isArray(result.Items)) fail();
+      return libraryViews(s, result.Items);
+    }
+
+    return { page, all, detail, collection, views, id: (item, type) => itemId(coda, s, item, type) };
+  }
+
+  const read = fn => (...args) => use((s, get) => fn(client(s, get), ...args));
+  const search = (map, filters, endpoint) => read((db, text, limit, offset) =>
+    db.page(map, { ...filters, SearchTerm: text.trim() }, limit, offset, endpoint));
+  const recent = (db, filters) => db.page(song, { ...filters, ...NEW }, 12).then(p => p.items);
+
+  return {
+    'search@1': {
+      searchSongs: search(song, TRACKS),
+      searchAlbums: search(album, ALBUMS),
+      searchArtists: search(artist, MUSIC, '/Artists'),
+      searchPlaylists: search(playlist, PLAYLISTS)
+    },
+    'songs@1': {
+      getSongs: read(async (db, songs) => {
+        const ids = [...new Set(songs.map(item => db.id(item, 't')))];
+        const found = new Map();
+        for (let i = 0; i < ids.length; i += 80) {
+          const rows = await db.all(song, { ...TRACKS, Ids: ids.slice(i, i + 80).join(',') });
+          for (const row of rows) found.set(row.id, row);
+        }
+        return songs.map(x => found.get(x.id)).filter(Boolean);
+      })
+    },
+    'library@1': {
+      playlistSectionTitle: '媒体库与歌单',
+      likedSongsAlwaysAvailable: true,
+      getUserPlaylists: read(async db => {
+        const [views, lists] = await Promise.all([db.views(), db.all(playlist, PLAYLISTS)]);
+        return [...views, ...lists];
+      }),
+      getLikedSongs: read(db => db.all(song, { ...TRACKS, IsFavorite: true })),
+      getUserAlbums: read(db => db.all(album, { ...ALBUMS, IsFavorite: true })),
+      getFollowedArtists: read(db => db.all(artist, { ...MUSIC, IsFavorite: true }, '/Artists'))
+    },
+    'catalog@1': {
+      getPlaylistDetail: read(async (db, item, limit, offset) => {
+        const id = db.id(item, 'list|music|video|mixed');
+        const kind = item.id.split('.')[1];
+        if (kind === 'list') {
+          const [info, tracks] = await Promise.all([
+            offset > 0 ? { id: item.id } : db.detail(item, 'list', playlist),
+            db.collection({}, '/Playlists/' + id + '/Items', limit, offset)
+          ]);
+          return { playlist: info, ...tracks, isOwned: false, isSubscribed: true };
+        }
+        const filters = kind === 'music' ? MUSIC : kind === 'video' ? VIDEO : TRACKS;
+        const tracks = await db.collection({ ...filters, ...NEW, ParentId: id === 'all' ? undefined : id },
+          undefined, limit, offset);
+        return { playlist: { id: item.id, title: item.title, isOwned: false }, ...tracks };
+      }),
+      getAlbumDetail: read(async (db, item, limit, offset) => {
+        const filters = { ...MUSIC, ...ORDER, ParentId: db.id(item, 'album') };
+        const [info, tracks] = await Promise.all([
+          offset > 0 ? { id: item.id } : db.detail(item, 'album', album),
+          db.collection(filters, undefined, limit, offset)
+        ]);
+        return { album: info, ...tracks };
+      }),
+      getArtistDetail: read(async (db, item) => {
+        const id = db.id(item, 'artist');
+        const [info, tracks] = await Promise.all([
+          db.detail(item, 'artist', artist), db.page(song, { ...MUSIC, ArtistIds: id }, 50)
+        ]);
+        return { artist: info, songs: tracks.items };
+      }),
+      getArtistTracks: read((db, item, limit, offset) =>
+        db.page(song, { ...MUSIC, ArtistIds: db.id(item, 'artist') }, limit, offset)),
+      getArtistAlbums: read((db, item, limit, offset) =>
+        db.page(album, { ...ALBUMS, ArtistIds: db.id(item, 'artist') }, limit, offset))
+    },
+    'coda.browse@1': {
+      getNewAlbums: read(async (db, limit, offset) => (await db.page(album, { ...ALBUMS, ...NEW }, limit, offset)).items),
+      getTopArtists: read(async (db, limit) => (await db.page(artist, MUSIC, limit, 0, '/Artists')).items),
+      getCategoryPlaylists: read((db, category, order, limit, offset) =>
+        db.page(playlist, PLAYLISTS, limit, offset))
+    },
+    'explore@1': {
+      shelves: [{ id: 'views', title: '媒体库' }, { id: 'lists', title: '歌单' },
+        { id: 'favorites', title: '收藏的歌单' }],
+      getSectionItems: read(async (db, key, offset = 0, limit) => {
+        if (key === 'favorites') return db.page(playlist, { ...PLAYLISTS, IsFavorite: true }, limit, offset);
+        if (key !== 'views') return db.page(playlist, PLAYLISTS, limit, offset);
+        const views = await db.views();
+        const end = offset + limitOf(limit);
+        return { items: views.slice(offset, end), total: views.length, hasMore: end < views.length };
+      })
+    },
+    'coda.home@1': {
+      modules: ['trending', 'videos', 'albums', 'artists', 'playlists'],
+      blocks: [
+        { slot: 'trending', title: '最近添加的音乐', layout: 'songs', requiresLogin: true },
+        { slot: 'videos', title: '听视频', layout: 'songs', requiresLogin: true },
+        { slot: 'playlists', title: '媒体库', layout: 'playlists', requiresLogin: true }
+      ],
+      getHomeFeed: read(async db => {
+        const [trending, videos, playlists] = await Promise.all([recent(db, MUSIC), recent(db, VIDEO), db.views()]);
+        return { trending, videos, playlists };
+      })
+    }
+  };
+}

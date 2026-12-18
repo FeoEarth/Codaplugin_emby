@@ -1,0 +1,21 @@
+{
+  "name": "codaplugin-emby",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "check": "node scripts/build.js --check",
+    "test": "npm run check && node --test test/*.test.js",
+    "test:android": "node test/android.js",
+    "test:ui": "node test/login.js"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "fflate": "0.8.4",
+    "playwright-core": "1.62.1"
+  }
+}

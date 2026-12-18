@@ -1,0 +1,206 @@
+// Optional Linux integration test. Only reads the specified Android checkout.
+// The stock QuickJS engine and coda-host.js run the exact packaged entry.
+// Node substitutes for JNI/Binder, native codec services, WebView and HTTP.
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { randomBytes } from 'node:crypto';
+import { join, resolve } from 'node:path';
+import assert from 'node:assert/strict';
+import { manifest, script, user, standard } from './host.js';
+import { serverAddress } from '../src/api.js';
+import { seek } from './seek.js';
+
+const root = resolve(process.env.CODA_ANDROID || '../Coda_Android');
+const q = join(root, 'third_party/quickjs-wrapper/native/quickjs');
+const prelude = readFileSync(join(root, 'app/src/main/assets/coda-host.js'), 'utf8');
+const temp = mkdtempSync('node_modules/quickjs-');
+const binary = join(temp, 'runner');
+const live = process.env.EMBY_TEST_URL;
+const login = live ? { mode: 'manual', address: live, allowHttp: true,
+  name: process.env.EMBY_TEST_USER, password: process.env.EMBY_TEST_PASSWORD || '' } : user;
+if (live) {
+  assert.ok(login.name && serverAddress(live));
+  assert.ok(/^https?:\/\/127\.0\.0\.1:\d+\//.test(live), 'Use a disposable loopback fixture');
+}
+
+let child;
+try {
+  const version = readFileSync(join(q, 'VERSION'), 'utf8').trim();
+  execFileSync('gcc', ['-std=gnu11', '-O1', '-fno-strict-aliasing', '-DCONFIG_VERSION="' + version + '"',
+    '-I', q, 'test/quickjs.c', ...['quickjs', 'cutils', 'dtoa', 'libregexp', 'libunicode'].map(x => join(q, x + '.c')),
+    '-lm', '-pthread', '-o', binary]);
+  child = spawn(binary, [], { env: {}, stdio: ['pipe', 'pipe', 'inherit'] });
+  const stdout = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  let completed, registration, signedIn = false, invocation = 0;
+  const replies = [];
+  const send = line => child.stdin.write(line + '\n');
+  const bytes = x => typeof x === 'string' ? Buffer.from(x) : Buffer.from(x.base64, 'base64');
+
+  async function handle(method, args) {
+    if (method === 'ui.page') {
+      const [op, , arg, values] = args;
+      if (op === 'open') return 'test-page';
+      if (op === 'script') assert.equal(arg, 'login.js');
+      if (op === 'evaluate') {
+        if (arg.includes('dismissed')) return false;
+        assert.equal(values.error, '');
+        assert.equal(signedIn, false);
+        signedIn = true;
+        return login;
+      }
+      return null;
+    }
+    assert.equal(method, 'net.fetch');
+    const [opts, body] = args;
+    const url = new URL(opts.url);
+    assert.equal(url.origin, new URL(login.address).origin);
+    assert.equal(opts.cookies, false);
+    assert.equal(opts.redirect, 'manual');
+    if (live) {
+      const r = await fetch(url, {
+        method: opts.method, headers: opts.headers, redirect: opts.redirect,
+        body: body ? Buffer.from(body, 'base64') : undefined, signal: AbortSignal.timeout(opts.timeout)
+      });
+      return { status: r.status, headers: Object.fromEntries(r.headers),
+        body: Buffer.from(await r.arrayBuffer()).toString('base64') };
+    }
+    const data = standard(url);
+    return { status: typeof data === 'number' ? data : 200, headers: {},
+      body: Buffer.from(JSON.stringify(data)).toString('base64') };
+  }
+
+  async function bridge([method, raw, id]) {
+    const args = JSON.parse(raw);
+    if (id) {
+      replies.push([id, true, await handle(method, args[1])]);
+      return {};
+    }
+    switch (method) {
+      case 'settle': completed = args; return {};
+      case 'sources.register': registration = args[1]; return {};
+      case 'url.parse': {
+        const u = new URL(args[0]);
+        return { value: Object.fromEntries(['protocol', 'hostname', 'port', 'username', 'password',
+          'pathname', 'search', 'hash'].map(k => [k, u[k]])) };
+      }
+      case 'random': return { bytes: randomBytes(args[0]).toString('base64') };
+      case 'hash': return { bytes: (await import('node:crypto')).createHash(args[0]).update(bytes(args[1])).digest('base64') };
+      case 'hex.encode': return { value: bytes(args[0]).toString('hex') };
+      case 'base64.encode': return { value: bytes(args[0]).toString('base64') };
+      case 'text.decode': return { value: bytes(args[0]).toString('utf8') };
+      default: throw Error('unexpected host call ' + method);
+    }
+  }
+
+  async function execute(code) {
+    send(code);
+    while (true) {
+      const { value, done } = await stdout.next();
+      if (done) throw Error('QuickJS exited');
+      if (value === 'idle') break;
+      send(JSON.stringify(await bridge(JSON.parse(value))));
+    }
+  }
+  const dispatch = (op, args) => execute('dispatch("k",' + JSON.stringify(op) + ',' + JSON.stringify(JSON.stringify(args)) + ')');
+  async function call(capability, member, ...args) {
+    completed = null;
+    const id = ++invocation;
+    if (!member) await dispatch('activate', [id]);
+    else await dispatch('invoke', [id, 'emby', capability + '@1', member, args]);
+    while (replies.length) await dispatch('reply', replies.shift());
+    assert.equal(completed?.[0], id);
+    if (!completed[1]) throw Error((member || 'activate') + ' ' + completed[2].code);
+    return JSON.parse(completed[2]);
+  }
+  const setup = { sources: { emby: manifest.sources[0] }, device: { platform: 'android', deviceId: 'test-android' },
+    hostVersion: '0.1.8', pluginVersion: manifest.version, pluginID: 'emby', language: 'zh-Hans' };
+  await execute('globalThis.__coda_host__={call:(_,name,raw,id)=>callNative(JSON.stringify([name,raw,id]))};');
+  await execute('(0,eval)(' + JSON.stringify(prelude) + ')');
+  await execute('globalThis.dispatch=__coda_setup__("k",' + JSON.stringify(setup) + ')');
+  await execute('(0,eval)(' + JSON.stringify(script) + ')');
+  await call();
+  assert.deepEqual(Object.keys(registration.capabilities).sort(), [...manifest.sources[0].requires].sort());
+  const signed = await call('auth', 'webLogin');
+  await call('auth', 'restoreSession', signed.credentials);
+  assert.equal(await call('auth', 'validate', signed.credentials), 'valid');
+  const songs = await call('search', 'searchSongs', 'Coda', 20, 0);
+  assert.ok(songs.items.length);
+  const targets = live ? songs.items : [songs.items[0]];
+  if (live) {
+    const views = await call('library', 'getUserPlaylists');
+    const liked = await call('library', 'getLikedSongs');
+    const albums = await call('library', 'getUserAlbums');
+    const artists = await call('library', 'getFollowedArtists');
+    const home = await call('coda.home', 'getHomeFeed');
+    assert.ok(home.videos.length && home.trending.length);
+    assert.ok(liked.length && albums.length && artists.length);
+    assert.ok(views.some(x => x.id.includes('.list.')));
+    for (const list of views) assert.ok((await call('catalog', 'getPlaylistDetail', list)).songs.length);
+    assert.ok((await call('catalog', 'getAlbumDetail', albums[0])).songs.length);
+    assert.ok((await call('catalog', 'getArtistDetail', artists[0])).songs.length);
+    assert.ok((await call('catalog', 'getArtistAlbums', artists[0], 20, 0)).items.length);
+    assert.ok((await call('catalog', 'getArtistTracks', artists[0], 20, 0)).items.length);
+    assert.equal((await call('songs', 'getSongs', targets)).length, targets.length);
+    for (const [kind, term] of [['Albums', 'Test'], ['Artists', 'Test'], ['Playlists', 'Test']])
+      assert.ok((await call('search', 'search' + kind, term, 10, 0)).items.length);
+    console.log('library', { views: views.length, favorites: liked.length, albums: albums.length, artists: artists.length });
+  }
+  for (const track of targets) {
+    const source = await call('playback.audio', 'getAudioSource', track, 'standard');
+    const url = new URL(source.url);
+    assert.equal(url.origin, new URL(login.address).origin);
+    assert.ok(url.searchParams.has('api_key'));
+    if (!live) continue;
+    await verifyStream(source, url);
+  }
+  if (live) {
+    const video = targets.find(t => t.data.video);
+    await call('auth', 'restoreSession', { ...signed.credentials, video: 'audio' });
+    const audio = await call('playback.audio', 'getAudioSource', video, 'standard');
+    assert.equal(audio.format, 'mp3');
+    await verifyStream(audio, new URL(audio.url));
+  }
+  await call('auth', 'logout');
+  if (live) {
+    await call('auth', 'restoreSession', signed.credentials);
+    assert.equal(await call('auth', 'validate', signed.credentials), 'invalid');
+  }
+  await dispatch('deactivate', []);
+  console.log('QuickJS', version, 'OK,', invocation, 'calls');
+} finally {
+  child?.stdin.end();
+  rmSync(temp, { recursive: true, force: true });
+}
+
+async function verifyStream(source, url) {
+  const direct = url.searchParams.get('Static') === 'true';
+  const data = await fetch(url, { headers: { Range: 'bytes=200000-204095' }, redirect: 'error',
+    signal: AbortSignal.timeout(15000) });
+  let range;
+  if (direct) {
+    assert.equal(data.status, 206);
+    assert.equal(data.headers.get('Content-Range'), 'bytes 200000-204095/' + source.size);
+    range = Buffer.from(await data.arrayBuffer());
+    assert.equal(range.length, 4096);
+  } else {
+    assert.equal(data.status, 200);
+    assert.equal(data.headers.get('Content-Type'), 'audio/mpeg');
+    await data.body.cancel();
+  }
+  // Keep the authenticated URL out of command-line arguments and error messages.
+  const media = Buffer.from(await (await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(30000) })).arrayBuffer());
+  if (direct) assert.deepEqual(range, media.subarray(200000, 204096));
+  if (direct) await seek(url);
+  const file = join(temp, 'test.media');
+  writeFileSync(file, media);
+  const output = execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,codec_name',
+    '-of', 'json', '-i', file]);
+  const pcm = execFileSync('ffmpeg', ['-nostdin', '-loglevel', 'error', '-ss', '62', '-i', file,
+    '-map', '0:a:0', '-t', '1', '-ac', '1', '-ar', '44100', '-f', 's16le', '-']);
+  assert.ok(pcm.length >= 86000 && pcm.some(x => x !== 0));
+  const streams = JSON.parse(output).streams;
+  assert.ok(streams.some(s => s.codec_type === 'audio'));
+  if (!direct) assert.equal(streams.length, 1);
+  console.log(source.title, source.format, data.status, streams.map(s => s.codec_name).join('+'));
+}

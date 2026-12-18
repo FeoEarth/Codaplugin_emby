@@ -1,0 +1,30 @@
+{
+  "coda": 1,
+  "id": "emby",
+  "name": "Emby",
+  "version": "1.0.0",
+  "author": "FeoEarth",
+  "description": "用服务器账号或 Emby Connect 听音乐和视频。支持搜索、专辑、歌手、只读歌单和收藏。",
+  "host": ">=0.1.7",
+  "main": "index.js",
+  "permissions": ["net", "ui.web"],
+  "hosts": ["*"],
+  "android": { "interactiveLogin": true },
+  "repository": "https://github.com/FeoEarth/Codaplugin_emby",
+  "bugs": "https://github.com/FeoEarth/Codaplugin_emby/issues",
+  "updateURL": "https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/main/update.json",
+  "sources": [{
+    "id": "emby",
+    "name": "Emby",
+    "shortName": "Emby",
+    "mark": {
+      "glyph": "11 1 m 13 1 l 23 11 l 23 13 l 13 23 l 11 23 l 1 13 l 1 11 l h 9 6.5 m 9 17.5 l 17.5 12 l h",
+      "palette": ["#479B45", "#70B85B", "#246632", "#BAE5A8"]
+    },
+    "enableNotice": "非官方只读插件。请从「网页登录」连接可信服务器。优先使用 HTTPS，HTTP 会明文传输凭证。听视频默认可能传输完整视频流，可在登录时改为只传音频。",
+    "requires": [
+      "auth@1", "search@1", "songs@1", "playback.audio@1", "library@1",
+      "catalog@1", "coda.home@1", "coda.browse@1", "explore@1"
+    ]
+  }]
+}
