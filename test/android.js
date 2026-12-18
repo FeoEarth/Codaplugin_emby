@@ -1,4 +1,4 @@
-// Optional Linux integration test. Only reads the specified Android checkout.
+// Optional Linux integration test. Only reads the specified host checkout.
 // The stock QuickJS engine and coda-host.js run the exact packaged entry.
 // Node substitutes for JNI/Binder, native codec services, WebView and HTTP.
 import { execFileSync, spawn } from 'node:child_process';
@@ -11,9 +11,11 @@ import { manifest, script, user, standard, song, video, result, trackInfo } from
 import { serverAddress } from '../src/api.js';
 import { seek } from './seek.js';
 
-const root = resolve(process.env.CODA_ANDROID || '../Coda_Android');
-const q = join(root, 'third_party/quickjs-wrapper/native/quickjs');
-const prelude = readFileSync(join(root, 'app/src/main/assets/coda-host.js'), 'utf8');
+const windows = process.argv.includes('--windows');
+const platform = windows ? 'windows' : 'android';
+const root = resolve(windows ? process.env.CODA_WINDOWS || '../Coda_Windows' : process.env.CODA_ANDROID || '../Coda_Android');
+const q = join(root, windows ? 'native/plugins/native/quickjs' : 'third_party/quickjs-wrapper/native/quickjs');
+const prelude = readFileSync(join(root, windows ? 'src/main/resources/plugins/coda-host.js' : 'app/src/main/assets/coda-host.js'), 'utf8');
 const temp = mkdtempSync('node_modules/quickjs-');
 const binary = join(temp, 'runner');
 const live = process.env.EMBY_TEST_URL;
@@ -74,13 +76,23 @@ try {
       probes++;
       return { status: 302, headers: { location: url.href.replace('tv.example.test', 'edge.example.test') }, body: '' };
     }
-    const data = demo(url);
+    const data = demo(url, opts, body);
     return { status: typeof data === 'number' ? data : 200, headers: {},
       body: Buffer.from(JSON.stringify(data)).toString('base64') };
   }
 
-  function demo(url) {
+  function demo(url, opts, body) {
     if (url.pathname.endsWith('/PlaybackInfo')) lookups++;
+    if (url.pathname.endsWith('/Items/51/PlaybackInfo')) {
+      if (opts.method === 'GET') return 405;
+      assert.equal(opts.method, 'POST');
+      const request = JSON.parse(Buffer.from(body, 'base64').toString());
+      assert.equal(request.UserId, '001');
+      assert.equal(request.AutoOpenLiveStream, false);
+      return { MediaSources: [{ Id: 'edition.51', ItemId: '51', SupportsDirectStream: true,
+        SupportsTranscoding: false, MediaStreams: [{ Type: 'Video' }] }] };
+    }
+    if (url.pathname.endsWith('/Users/001/Items/51')) return { Id: '51', RunTimeTicks: 990000000 };
     if (url.pathname.endsWith('/Items/60/PlaybackInfo')) return trackInfo('mkv', 'aac', {
       ItemId: '60', Size: 154500000, SupportsDirectStream: true, SupportsTranscoding: false,
       DirectStreamUrl: '/play/video/opaque-60?api_key=sample%2Btoken%3D'
@@ -146,8 +158,8 @@ try {
     if (!completed[1]) throw Error((member || 'activate') + ' ' + completed[2].code);
     return JSON.parse(completed[2]);
   }
-  const setup = { sources: { emby: manifest.sources[0] }, device: { platform: 'android', deviceId: 'test-android' },
-    hostVersion: '0.1.8', pluginVersion: manifest.version, pluginID: 'emby', language: 'zh-Hans' };
+  const setup = { sources: { emby: manifest.sources[0] }, device: { platform, deviceId: 'test-' + platform },
+    hostVersion: windows ? '0.1.7' : '0.1.8', pluginVersion: manifest.version, pluginID: 'emby', language: 'zh-Hans' };
   await execute('globalThis.__coda_host__={call:(_,name,raw,id)=>callNative(JSON.stringify([name,raw,id]))};');
   await execute('(0,eval)(' + JSON.stringify(prelude) + ')');
   await execute('globalThis.dispatch=__coda_setup__("k",' + JSON.stringify(setup) + ')');
@@ -161,6 +173,15 @@ try {
   assert.ok(songs.items.length);
   const targets = songs.items;
   if (!live) {
+    const partial = { ...targets.find(t => t.data.video), id: signed.credentials.userid + '.t.51', durationMs: 0 };
+    const fallback = await call('playback.audio', 'getAudioSource', partial, 'standard');
+    assert.equal(new URL(fallback.url).pathname, '/proxy/emby/Videos/51/stream');
+    assert.equal(new URL(fallback.url).searchParams.get('MediaSourceId'), 'edition.51');
+    assert.equal(fallback.durationMs, 99000);
+    assert.equal(fallback.format, undefined);
+    assert.equal(lookups, 2);
+  }
+  if (!live && !windows) {
     const shelves = await call('explore', 'getShelves');
     const shelf = shelves.find(item => item.id.endsWith('.video.8'));
     const groups = await call('explore', 'getSectionItems', shelf.id, 0, 20);
@@ -212,7 +233,7 @@ try {
     assert.ok(url.searchParams.has('api_key'));
     if (!live) {
       assert.equal(url.pathname, track.data.video ? '/proxy/emby/videos/5/original.mkv' : '/proxy/emby/Audio/4/stream.flac');
-      assert.equal(source.boundedRanges, track.data.video ? true : undefined);
+      assert.equal(source.boundedRanges, !windows && track.data.video ? true : undefined);
       continue;
     }
     await verifyStream(source, url);
@@ -230,7 +251,7 @@ try {
     assert.equal(await call('auth', 'validate', signed.credentials), 'invalid');
   }
   await dispatch('deactivate', []);
-  console.log('QuickJS', version, 'OK,', invocation, 'calls');
+  console.log(platform, 'QuickJS', version, 'OK,', invocation, 'calls');
 } finally {
   child?.stdin.end();
   rmSync(temp, { recursive: true, force: true });

@@ -2,6 +2,39 @@
 
 只修改插件仓库。原版 Coda、Android 与 Windows 的宿主代码均只读。以下分别记录执行过的测试、源码核对和仍需真机确认的范围。
 
+## 1.0.6 放宽视频取流条件
+
+Android 当前代码 `29573e8` 的 `PluginPolicy.kt` 把 `no-stream` 和 `not-found` 都显示为「没有可用的完整音源」。旧版脱敏日志有 HTTP 200 后插件报 `no-stream` 的记录。该提示本身无法判断是媒体信息不全、服务器拒绝、接口缺失还是其他问题。宿主后续的原生探测另由 `PluginAudio.kt` 和 `OfficialAudio.kt` 处理。Windows `73c85ea` 的 `Streams.kt` 允许省略格式和时长，实际时长还需通过媒体探测。
+
+### 插件改动
+
+- 默认听视频时，将容器、编码和音轨列表用于版本排序。缺少音轨信息时保留直出候选。原版 Coda 遇到兼容风险仍优先选兼容版本或明确可用的音频转码。无法转码时，即使只有 MKV 或非常见首轨也交给原生播放器尝试。「只传音频」始终禁止回退原片。
+- 按 [Emby 视频流接口](https://dev.emby.media/doc/restapi/Video-Streaming.html) 支持带扩展名和无扩展名的静态请求。支持常见容器别名、含完整反代子路径的原片地址、`Static=True`、版本标记和零起点。单一媒体源缺少源 ID 时，只有明确允许直出且绑定当前条目才会使用服务器默认版本。缺失时长先读播放信息，必要时再查一次当前用户的条目详情。
+- 远端存储须明确允许直出。没有提供直出地址时，只有条目标识匹配或有当前播放会话与媒体源标识，才会向已登录服务器请求静态视频。插件不会打开 `Path` 或把令牌发到其他初始主机。拒绝冲突的票据、条目、会话和用户标识。对视频的 GET 播放信息请求，只有 404、405 或缺少媒体源时才尝试一次 POST，不自动打开直播流。
+
+### 同组样本对照
+
+使用 1.0.5 与 1.0.6 两个压缩包，在相同的模拟接口上逐一运行 [video.test.js](test/video.test.js) 开头的 9 组异常元数据。覆盖缺失音轨、容器别名、非常见封装、非标准媒体源 ID 和未知编码。每组均模拟允许直出且没有转码权限。数字表示成功生成当前服务器静态视频地址的组数。这些专门挑选的边界样本不能代表真实媒体库的播放成功率。
+
+| 宿主配置 | 1.0.5 | 1.0.6 |
+| --- | --- | --- |
+| Android | 2/9 | 9/9 |
+| Windows | 2/9 | 9/9 |
+| iOS | 0/9 | 9/9 |
+| macOS | 0/9 | 9/9 |
+
+### 发布包验证
+
+| 项目 | 结果 |
+| --- | --- |
+| 自动化 | 93 项通过。含同一播放信息请求合并、404 和 405 回退、账号和条目隔离、拒绝转码、只传音频及错误票据 |
+| Android 和 Windows | 在 Linux 分别编译两端的 QuickJS 2026-06-04，加载各自的原版 `coda-host.js`。Android 完成 17 次调用，Windows 完成 9 次。均覆盖 GET 405 后 POST 成功、无扩展名直出和补取时长。Android 的 Chromium 登录测试三种尺寸通过 |
+| 原版 Coda | WebKit 26.5 加载原版 `1e8deb6` 的 JavaScriptCore 预加载脚本。iOS、macOS 各通过 4 次登录流程与 25 次模拟 API 调用，含 GET 404 后 POST 返回只有画面轨信息、禁转码的 Matroska 原片 |
+| 回环跳转 | 用真实的 100 秒 H.264 + AAC MP4 模拟接口只列画面、无容器、无时长、仅支持 POST。四种配置均取回真实时长，返回无扩展名静态地址。FFmpeg 对每个地址均取得非零偏移的 206 响应，跳到第 87 秒后解出非静音音频。另有 Apple 两种配置下 MP3、FLAC、MP4 的 6 次跳转通过 |
+| 持续读取 | Android 分段读取模拟中的 72 次范围请求解出约 100 秒音频。该测试使用本地限速与模拟停顿，不代表公网速度 |
+
+本版验证使用本地样本和模拟账号，未复测用户的临时服务器。未运行四端完整客户端。实际解码、系统网络策略、Android 对整曲时长的核验和网络缓冲仍由宿主及设备决定。
+
 ## 1.0.5 原版 Coda（iOS 和 macOS）
 
 ### 宿主核对
@@ -170,7 +203,7 @@ Android API 36 x86_64 模拟器运行 [Probe.kt](test/Probe.kt)，直接编入�
 - **会话与缓存**　以规范化 API 根地址、服务器 ID、本地用户 ID 的 SHA-256 前 128 位标记账号与媒体 ID。同一账号换反代地址也会隔离。Android 按插件激活会话保留短期播放解析结果，持久媒体缓存由宿主绑定曲目标识与账号版本。插件没有额外磁盘缓存，无法主动清除宿主的历史记录或缓存文件。
 - **播放**　当前原生播放接口没有自定义 HTTP 请求头通道。API 请求走认证头，只有播放 URL 带用户令牌。封面不附令牌，受认证或主机策略限制时可能不显示。直出视频使用原容器，实际可用性取决于设备的提取器和音轨解码器。
 - **进度**　v1 没有让插件接管拖动的回调。Android 对导入流会核实实际时长，转码测试返回的流缺少可用长度与字节定位，可能在播放前被拒绝。直出时请让反代保留范围响应。插件不虚构长度、时长或范围支持。
-- **未验证**　Connect 登录、列表、服务器身份核对、交换、重连和撤销用协议模拟覆盖。未使用真实云账号。未运行完整的 Android、Windows 或 Apple 客户端。Windows 只做了代码核对。
+- **未验证**　Connect 登录、列表、服务器身份核对、交换、重连和撤销用协议模拟覆盖。未使用真实云账号。未运行完整的 Android、Windows 或 Apple 客户端。
 
 协议依据包括 Emby 的[用户认证](https://github.com/MediaBrowser/Emby.SDK/blob/45e7301/Documentation/doc/restapi/User-Authentication.html)、[Emby Connect](https://github.com/MediaBrowser/Emby.SDK/blob/45e7301/Documentation/doc/restapi/Emby-Connect.html)、[音频流](https://github.com/MediaBrowser/Emby.SDK/blob/45e7301/Documentation/doc/restapi/Audio-Streaming.html)以及 Emby Web 的 Connect 表单请求格式。
 
@@ -193,10 +226,11 @@ Apple 测试需要 Playwright 的 WebKit 运行环境和只读的原版 Coda 源
 CODA_APPLE=../Coda npm run test:apple
 ```
 
-以下两项在 Linux 运行，需 GCC、系统 Chromium 和只读 Android 源码。可用 `CHROMIUM` 指定浏览器路径。
+以下测试在 Linux 运行，需 GCC、系统 Chromium 和相应宿主的只读源码。可用 `CHROMIUM` 指定浏览器路径。
 
 ```sh
 CODA_ANDROID=../Coda_Android npm run test:android
+CODA_WINDOWS=../Coda_Windows npm run test:windows
 CODA_ANDROID=../Coda_Android npm run test:ui
 ```
 

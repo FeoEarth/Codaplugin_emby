@@ -201,7 +201,7 @@ test('TS variants on servers without transcoding can reach the native probe', as
   }
 });
 
-test('remote storage needs a valid Emby original grant and explicit direct rights', async () => {
+test('remote storage needs explicit direct rights and never follows a conflicting grant', async () => {
   const remote = { IsRemote: true, Protocol: 'Http', Path: 'https://storage.invalid/object',
     SupportsDirectStream: true, SupportsTranscoding: false };
   const { h, item } = await open(source(remote));
@@ -211,9 +211,20 @@ test('remote storage needs a valid Emby original grant and explicit direct right
   assert.doesNotMatch(JSON.stringify(audio), /storage\.invalid/);
   const granted = source().MediaSources[0].DirectStreamUrl;
   for (const override of [{ SupportsDirectStream: false }, { SupportsDirectStream: undefined },
-    { DirectStreamUrl: undefined }, { DirectStreamUrl: 'https://storage.invalid' + granted },
+    { DirectStreamUrl: 'https://storage.invalid' + granted },
     { DirectStreamUrl: granted.replace('play123', 'other') }]) {
     const testCase = await open(source({ ...remote, ...override }));
     await assert.rejects(testCase.h.audio.getAudioSource(testCase.item), { code: 'no-stream' });
   }
+  const noUrl = source({ ...remote, DirectStreamUrl: undefined });
+  const permitted = await open(noUrl);
+  const url = new URL((await permitted.h.audio.getAudioSource(permitted.item)).url);
+  assert.equal(url.href.startsWith('https://music.test:8920/proxy/emby/Videos/5/stream.mkv?'), true);
+  assert.equal(url.searchParams.get('PlaySessionId'), 'play123');
+  assert.equal(url.searchParams.get('MediaSourceId'), 'mediasource_4');
+  assert.equal(url.searchParams.get('EnableRemoteMedia'), 'false');
+  assert.ok(!url.href.includes('storage.invalid'));
+  delete noUrl.PlaySessionId;
+  const unbound = await open(noUrl);
+  await assert.rejects(unbound.h.audio.getAudioSource(unbound.item), { code: 'no-stream' });
 });

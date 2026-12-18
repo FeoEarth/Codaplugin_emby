@@ -76,6 +76,8 @@ export async function request(coda, url, headers, options = {}) {
   if (status === 401) throw fail('auth-required', '认证失败，请重新登录。');
   if (status === 403) throw fail('forbidden', '服务器拒绝访问，请检查账号权限。');
   if (status === 404) throw fail('not-found', '找不到指定的资源或接口。');
+  if (status === 405 && url.includes('/PlaybackInfo?') && !options.method)
+    throw fail('method-not-allowed', '服务器不支持此请求方式。');
   if (status === 429) throw fail('rate-limited', '服务器繁忙，请稍后重试。');
   if (status >= 300 && status < 400) throw fail('redirect', '请填写跳转后的服务器地址。');
   if (!response.ok) throw fail('unavailable', 'Emby 请求失败，HTTP ' + status);

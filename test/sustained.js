@@ -143,6 +143,32 @@ try {
       await apple.auth.logout();
     }
   }
+
+  // The file contains AAC but this catalog only listed the picture. Omit
+  // the format, strip the duration and require the generic static endpoint.
+  const bare = '/proxy/emby/Videos/5/stream';
+  fixtures.set(bare, fixtures.get(path));
+  for (const platform of ['android', 'windows', 'ios', 'macos']) {
+    const sparse = host((url, init) => {
+      if (url.pathname.endsWith('/Items')) return result([{ ...video, RunTimeTicks: undefined }]);
+      if (url.pathname.endsWith('/PlaybackInfo')) {
+        if (init.method !== 'POST') return 405;
+        return { MediaSources: [{ Id: 'light', ItemId: video.Id, SupportsDirectStream: true,
+          SupportsTranscoding: false, Size: sample.length, MediaStreams: [{ Type: 'Video', Codec: 'h264' }] }] };
+      }
+      if (url.pathname.endsWith('/Users/001/Items/5')) return { ...video, RunTimeTicks: seconds * 1e7 };
+      return standard(url);
+    }, [{ ...user, address, allowHttp: true }], platform);
+    const { credentials } = await sparse.auth.webLogin();
+    await sparse.auth.restoreSession(credentials);
+    const output = await sparse.audio.getAudioSource((await sparse.library.getLikedSongs())[0]);
+    assert.equal(output.format, undefined);
+    assert.equal(output.durationMs, seconds * 1000);
+    assert.equal(new URL(output.url).pathname, bare);
+    console.log(platform, 'incomplete video metadata');
+    await seek(output.url);
+    await sparse.auth.logout();
+  }
 } finally {
   server.close();
   server.closeAllConnections();

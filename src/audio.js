@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { identifier, isApple, itemId, query } from './api.js';
+import { conversionRank, deviceDependent, videoRank, videoRoute, videoSourceId } from './video.js';
 import { fileRate, playbackNode, rateLabel, useWindows, windowBits } from './transfer.js';
 
 function tier(codec, stream, bitrate) {
@@ -10,101 +11,58 @@ function tier(codec, stream, bitrate) {
 }
 
 const portable = ['aac', 'mp3', 'flac', 'opus', 'vorbis', 'alac'];
-const codecOf = stream => String(stream?.Codec || '').toLowerCase();
-const videoContainers = ['mp4', 'm4v', 'mov', 'mkv', 'webm', 'ts', 'mts', 'm2ts'];
-const appleContainers = ['mp4', 'm4v', 'mov'];
-const appleAudio = ['aac', 'alac', 'mp3'];
+const codecOf = stream => String(stream?.Codec || '').trim().toLowerCase();
+const isAudio = stream => String(stream?.Type).toLowerCase() === 'audio' && !stream.IsExternal;
+const positive = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
+const durationOf = row => positive(Math.round(row?.RunTimeTicks / 10000));
 
-function candidate(source, song, s, id, playSession, apple) {
-  if (!identifier(source?.Id) || source.IsInfiniteStream || source.RequiresOpening ||
-      source.RequiresClosing || source.ServerId && source.ServerId !== s.serverId ||
+function candidate(source, song, s, id, playSession, apple, single) {
+  if (!source || source.IsInfiniteStream || source.RequiresOpening || source.RequiresClosing ||
+      source.ServerId && source.ServerId !== s.serverId ||
       source.ItemId != null && identifier(source.ItemId) !== id) return null;
   const streams = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
-  const audio = streams.filter(t => t.Type === 'Audio' && !t.IsExternal);
-  if (streams.length && !audio.length) return null;
+  const audio = streams.filter(isAudio);
+  const container = String(source.Container || '').toLowerCase().split(',')[0].trim();
+  const knownVideo = !!song.data?.video || source.MediaType === 'Video';
+  if (!knownVideo && streams.length && !audio.length) return null;
+  const video = knownVideo ||
+    streams.some(t => String(t?.Type).toLowerCase() === 'video' &&
+      (!['mjpeg', 'png'].includes(codecOf(t)) || !['mp3', 'flac', 'm4a'].includes(container)));
+  const durationMs = durationOf(source) || positive(song.durationMs);
   const preferred = audio.find(t => t.Index === source.DefaultAudioStreamIndex) ||
     audio.find(t => t.IsDefault) || audio[0] || {};
-  const container = String(source.Container || '').toLowerCase().split(',')[0];
-  const video = !!song.data?.video || streams.some(t => t.Type === 'Video' &&
-    (!['mjpeg', 'png'].includes(t.Codec) || !['mp3', 'flac', 'm4a'].includes(container)));
-  // Coda on Apple probes the first embedded track. A later AAC track
-  // cannot be selected by a v1 AudioSource on a static video stream.
-  let stream = preferred;
-  if (video && apple) stream = audio[0] || preferred;
-  else if (video && !portable.includes(codecOf(preferred)))
-    stream = audio.find(t => portable.includes(codecOf(t))) || preferred;
-  const codec = codecOf(stream) || container;
-  const durationMs = Math.round(source.RunTimeTicks / 10000) || song.durationMs;
-  if (!Number.isSafeInteger(durationMs) || durationMs <= 0) return null;
   const base = { source, container, video, durationMs };
-  // A static video response still contains the video bytes. Media3 reads its
-  // audio track and can seek using the original container's sample table.
-  const original = !video && ['flac', 'mp3'].includes(container) && codec === container;
-  let compatible;
+  const canConvert = source.SupportsTranscoding !== false && s.audioTranscoding !== 'denied';
   if (video) {
-    const playable = apple
-      ? appleContainers.includes(container) && (!codecOf(stream) || appleAudio.includes(codec))
-      : videoContainers.includes(container);
-    compatible = s.video !== 'audio' && playable;
-  } else {
-    compatible = ['m4a', 'mp4', 'ogg', 'opus', 'wav'].includes(container) &&
-      ['aac', 'alac', 'mp3', 'flac', 'vorbis', 'opus', 'pcm_s16le', 'pcm_s24le'].includes(codec);
-    if (apple && container === 'aac' && codec === 'aac') compatible = true;
-  }
-  const local = !source.IsRemote && (!source.Protocol || source.Protocol === 'File');
-  // The storage protocol may describe Emby's upstream. Never open its Path.
-  // Remote storage requires an explicit grant on the authenticated server.
-  const url = video && compatible ? originalVideoUrl(s, id, source, playSession, container) : undefined;
-  if ((original || compatible) && source.SupportsDirectStream !== false &&
-      (local || (url && source.SupportsDirectStream === true))) {
-    if (apple) {
-      const best = !video || (codec === 'aac' && !(stream.Channels > 2));
-      return { ...base, stream, codec, url, direct: true, rank: original ? 0 : best ? 1 : 2 };
+    // Only a single, bound version may use Emby's default MediaSourceId.
+    // Never substitute the item ID for a missing source ID.
+    if (!videoSourceId(source.Id) && !(single && (source.Id == null || source.Id === '') &&
+        identifier(source.ItemId) === id && source.SupportsDirectStream === true)) return null;
+    const route = videoRoute(s, id, source, playSession);
+    if (route) {
+      // The Apple host probes the first embedded track. Other hosts may
+      // select a portable alternative in the same container.
+      const stream = apple ? audio[0] || preferred : portable.includes(codecOf(preferred))
+        ? preferred : audio.find(t => portable.includes(codecOf(t))) || preferred;
+      const codec = codecOf(stream);
+      const rank = videoRank(apple, route.container, codec, codecOf(audio[0]), stream.Channels, portable);
+      // Only prefer conversion for a known compatibility risk when the
+      // server actually advertises it. Otherwise let the player inspect it.
+      if (rank < deviceDependent || !canConvert || source.SupportsTranscoding !== true)
+        return { ...base, ...route, stream, codec, direct: true, rank };
     }
-    // Some servers disable all transcoding. Let capable devices try Dolby,
-    // DTS and other native formats, after exhausting more portable versions.
-    const nativeOnly = video && (!portable.includes(codec) || ['ts', 'mts', 'm2ts'].includes(container));
-    if (!nativeOnly || source.SupportsTranscoding === false)
-      return { ...base, stream, codec, url, direct: true,
-        rank: original ? 0 : nativeOnly ? 3 : video && !portable.includes(codecOf(audio[0])) ? 2 : 1 };
+  } else {
+    if (!identifier(source.Id) || !durationMs) return null;
+    const codec = codecOf(preferred) || container;
+    const original = ['flac', 'mp3'].includes(container) && codec === container;
+    const compatible = (['m4a', 'mp4', 'ogg', 'opus', 'wav'].includes(container) &&
+      [...portable, 'pcm_s16le', 'pcm_s24le'].includes(codec)) ||
+      (apple && container === 'aac' && codec === 'aac');
+    if ((original || compatible) && source.SupportsDirectStream !== false &&
+        !source.IsRemote && (!source.Protocol || source.Protocol === 'File'))
+      return { ...base, stream: preferred, codec, direct: true, rank: original ? 0 : 1 };
   }
-  if (source.SupportsTranscoding === false || (apple && s.audioTranscoding === 'denied')) return null;
-  return { ...base, stream: preferred, direct: false, rank: 4 };
-}
-
-// Only accept known video routes on the configured API base. Preserve the
-// reverse proxy prefix, never a server-provided authority or storage path.
-function originalVideoUrl(s, id, source, playSession, format) {
-  const value = source.DirectStreamUrl;
-  if (!playSession || typeof value !== 'string' || value.length > 8192 || /[\\#\s\x00-\x1f\x7f]/.test(value)) return;
-  const relative = value.startsWith(s.base + '/') ? value.slice(s.base.length) : value;
-  // Some compatible servers issue an opaque playback ticket. It has no
-  // item/session fields in the URL, so require the binding on the source
-  // itself. Rebuild the path on this login's API base. Never follow a
-  // returned storage path, host or arbitrary parameters in the plugin.
-  const ticket = /^\/(?:emby\/)?play\/video\/([a-zA-Z0-9_-]{1,160})\?api_key=([^&?]+)$/.exec(relative);
-  if (ticket && identifier(source.ItemId) === id && source.SupportsDirectStream === true) {
-    if (new URLSearchParams('api_key=' + ticket[2]).get('api_key') !== s.accessToken) return;
-    return s.base + '/play/video/' + ticket[1] + query({ api_key: s.accessToken });
-  }
-  const match = /^\/?(?:emby\/)?(videos\/([\w-]+)\/(original|stream)(?:\.([a-z0-9]+))?)\?([^?]+)$/i.exec(relative);
-  if (!match || match[2] !== id || (match[4] && match[4].toLowerCase() !== format)) return;
-  const stream = match[3].toLowerCase() === 'stream';
-  if (!stream && !match[4]) return;
-  const expected = new Map([
-    ['deviceid', s.deviceId], ['mediasourceid', String(source.Id)], ['playsessionid', playSession],
-    ['api_key', s.accessToken], ['userid', s.uid], ['static', 'true']
-  ]);
-  const seen = new Set();
-  for (const [name, value] of new URLSearchParams(match[5])) {
-    const key = name.toLowerCase();
-    if (seen.has(key) || expected.get(key) !== value) return;
-    seen.add(key);
-  }
-  if (!seen.has('mediasourceid') || !seen.has('playsessionid') || (stream && !seen.has('static'))) return;
-  const url = s.base + '/' + match[1] + '?' + match[5];
-  if (seen.has('api_key')) return url;
-  if (source.AddApiKeyToDirectStreamUrl === true) return url + '&api_key=' + encodeURIComponent(s.accessToken);
+  return canConvert ? { ...base, stream: preferred, direct: false, rank: conversionRank } : null;
 }
 
 // Android PlaybackDuration.matches rejects another cut of the same film
@@ -150,28 +108,65 @@ function versionOrder(a, b, android, apple, duration) {
   return rateOf(a) === rateOf(b) ? 0 : rateOf(a) - rateOf(b);
 }
 
-async function selectSource(coda, s, get, song, id) {
+async function playbackInfo(s, call, song, id) {
+  const path = '/Items/' + id + '/PlaybackInfo';
+  const params = { UserId: s.uid };
+  // Some compatible servers expose only the POST form of the same read.
+  // Do not retry a denied, rate-limited, timed-out or rejected request.
+  try {
+    const data = await call(path, params);
+    if (!song.data?.video || data.ErrorCode || data.MediaSources?.length ||
+        data.ServerId && data.ServerId !== s.serverId ||
+        data.ItemId != null && identifier(data.ItemId) !== id) return data;
+  } catch (error) {
+    if (!song.data?.video || !['not-found', 'method-not-allowed'].includes(error.code)) throw error;
+  }
+  return call(path, params, 6000, {
+    UserId: s.uid, AutoOpenLiveStream: false, EnableDirectPlay: s.video !== 'audio',
+    EnableDirectStream: s.video !== 'audio', EnableTranscoding: s.audioTranscoding !== 'denied'
+  });
+}
+
+async function lookupDuration(coda, s, call, id, source) {
+  // Android normally needs a duration to verify a complete track. Only read
+  // the item's details when neither the list nor PlaybackInfo had one.
+  let row;
+  try {
+    row = await call('/Users/' + s.uid + '/Items/' + id, { Fields: 'MediaSources' }, 3500);
+  } catch (error) {
+    if (['not-found', 'timeout', 'unavailable', 'invalid-response', 'network'].includes(error.code)) return;
+    throw error;
+  }
+  if (identifier(row.Id) !== id || row.ServerId && row.ServerId !== s.serverId)
+    throw coda.sources.error('invalid-response', '视频详情与当前条目不符。');
+  const sources = Array.isArray(row.MediaSources) ? row.MediaSources : [];
+  const version = sources.find(m => m && videoSourceId(m.Id) && String(m.Id) === String(source.Id) &&
+    (!m.ServerId || m.ServerId === s.serverId) && (m.ItemId == null || identifier(m.ItemId) === id));
+  return durationOf(version) || durationOf(row);
+}
+
+async function selectSource(coda, s, call, song, id) {
   const start = Date.now();
-  const info = await get('/Items/' + id + '/PlaybackInfo', { UserId: s.uid });
+  const info = await playbackInfo(s, call, song, id);
   const lookupMs = Math.max(0, Date.now() - start);
   if (info.ErrorCode) throw coda.sources.error('rejected', 'Emby 拒绝了播放请求，请检查账号权限。');
+  if (info.ServerId && info.ServerId !== s.serverId || info.ItemId != null && identifier(info.ItemId) !== id)
+    throw coda.sources.error('invalid-response', '播放信息与当前服务器或条目不符。');
   if (!Array.isArray(info.MediaSources))
     throw coda.sources.error('invalid-response', 'Emby 没有返回媒体源列表。');
   const android = coda.device.platform === 'android';
   const apple = isApple(coda);
   const playSession = identifier(info.PlaySessionId);
-  const choice = info.MediaSources.map(m => candidate(m, song, s, id, playSession, apple)).filter(Boolean)
+  const single = info.MediaSources.length === 1;
+  const choice = info.MediaSources.map(m => candidate(m, song, s, id, playSession, apple, single)).filter(Boolean)
     .sort((a, b) => versionOrder(a, b, android, apple, song.durationMs))[0];
-  if (!choice && apple && song.data?.video && info.MediaSources.length &&
-      (s.audioTranscoding === 'denied' || info.MediaSources.every(m => m?.SupportsTranscoding === false)))
-    throw coda.sources.error('unsupported', s.video === 'audio'
-      ? '服务器不允许音频转码。请取消「听视频时只传音频」，并选择首条音轨为 AAC 的 MP4。'
-      : '未找到可直出的 Apple 兼容版本，服务器也不允许音频转码。请尝试首条音轨为 AAC 的 MP4。');
   if (!choice && s.video === 'audio' && song.data?.video && info.MediaSources.length &&
-      info.MediaSources.every(m => m?.SupportsTranscoding === false))
+      (s.audioTranscoding === 'denied' || info.MediaSources.every(m => m?.SupportsTranscoding === false)))
     throw coda.sources.error('unsupported', '服务器不允许转码，请重新登录并取消「听视频时只传音频」。');
   if (!choice) throw coda.sources.error('no-stream', '无可用音轨或服务器不允许此播放方式。');
 
+  if (choice.video && !choice.durationMs)
+    choice.durationMs = durationOf(info) || await lookupDuration(coda, s, call, id, choice.source);
   const { source, stream, direct, video, durationMs } = choice;
   const format = direct ? choice.container : 'mp3';
   const bitrate = direct ? stream.BitRate || (!video && source.Bitrate) || undefined : 192000;
@@ -186,10 +181,10 @@ async function selectSource(coda, s, get, song, id) {
     if (s.videoRead === 'ranges' || (s.videoRead !== 'continuous' && useWindows(rateOf(choice), lookupMs)))
       metadata.boundedRanges = true;
   }
-  const parts = [title, format.toUpperCase()];
+  const parts = [title, format ? format.toUpperCase() : '自动识别'];
   if (direct && video && android) {
     const tracks = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
-    const first = codecOf(tracks.find(t => t.Type === 'Audio' && !t.IsExternal));
+    const first = codecOf(tracks.find(isAudio));
     if (portable.includes(first) || ['ac3', 'eac3', 'dts', 'truehd'].includes(first))
       parts.push('首轨 ' + first.toUpperCase());
     const rate = rateLabel(rateOf(choice));
@@ -280,7 +275,7 @@ export function playback(coda, use) {
         // AudioSource v1 exposes no arbitrary HTTP headers. Never put a
         // playback URL with api_key in song.data, a log or a cover.
         const route = direct && video ? '/Videos/' : '/Audio/';
-        const url = s.base + route + id + '/stream.' + metadata.format +
+        const url = s.base + route + id + '/stream' + (metadata.format ? '.' + metadata.format : '') +
           query({ ...params, api_key: s.accessToken });
         return { url, ...metadata };
       });

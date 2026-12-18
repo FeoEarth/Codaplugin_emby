@@ -11,6 +11,7 @@
     "check": "node scripts/build.js --check",
     "test": "npm run check && node --test test/*.test.js",
     "test:android": "node test/android.js",
+    "test:windows": "node test/android.js --windows",
     "test:apple": "node test/apple.js",
     "test:stream": "node test/sustained.js",
     "test:ui": "node test/login.js"

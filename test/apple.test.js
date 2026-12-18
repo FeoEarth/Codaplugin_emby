@@ -115,7 +115,7 @@ test('Apple uses the audio endpoint for incompatible containers or explicit audi
   }
 });
 
-test('Apple respects source and account denials even if PlaybackInfo advertises transcoding', async () => {
+test('Apple tries the authorized original when either account or source denies transcoding', async () => {
   for (const accountDenied of [true, false]) {
     const h = await restored(url => {
       if (url.pathname.endsWith('AuthenticateByName')) return { ...authenticated,
@@ -125,7 +125,11 @@ test('Apple respects source and account denials even if PlaybackInfo advertises 
       return standard(url);
     });
     const [item] = await h.library.getLikedSongs();
-    await assert.rejects(h.audio.getAudioSource(item), { code: 'unsupported', message: /AAC.*MP4/ });
+    const url = new URL((await h.audio.getAudioSource(item)).url);
+    assert.equal(url.pathname, '/proxy/emby/Videos/5/stream.mkv');
+    assert.equal(url.searchParams.get('Static'), 'true');
+    assert.equal(url.searchParams.has('AudioCodec'), false);
+    assert.equal(url.searchParams.get('MediaSourceId'), 'mediasource_4');
   }
 });
 

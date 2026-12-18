@@ -107,7 +107,7 @@ async function signIn(coda, action, choices) {
   }
   s.userid = scope(coda, s);
   const denied = user.Policy?.EnableAudioPlaybackTranscoding === false;
-  if (isApple(coda)) updateAudioPolicy(s, user);
+  updateAudioPolicy(s, user);
   return { s, askVideo: s.video === 'audio' && denied };
 }
 
@@ -195,10 +195,11 @@ export function accounts(coda) {
     const session = active;
     try {
       const s = await current();
-      const get = async (path, values, timeout = 12000) => {
+      const call = async (path, values, timeout = 12000, json) => {
         check(session);
         const data = await request(coda, s.base + path + query(values || {}),
-          embyHeaders(coda, s.deviceId, s.accessToken, s.uid), { timeout });
+          embyHeaders(coda, s.deviceId, s.accessToken, s.uid),
+          json === undefined ? { timeout } : { timeout, method: 'POST', json });
         check(session);
         return data;
       };
@@ -214,7 +215,7 @@ export function accounts(coda) {
         check(session);
         return response;
       };
-      const result = await operation(s, get, probe);
+      const result = await operation(s, call, probe);
       check(session);
       return result;
     } catch (e) {
@@ -337,7 +338,7 @@ export function accounts(coda) {
         return await use(async (s, get) => {
           const user = await get('/Users/' + s.uid);
           requireAccount(coda, identifier(user.Id) === s.uid);
-          if (apple) updateAudioPolicy(s, user);
+          updateAudioPolicy(s, user);
           return 'valid';
         });
       } catch (e) {

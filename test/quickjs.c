@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Line transport for Android's unmodified QuickJS sources and coda-host.js.
+// Line transport for either host's unmodified QuickJS sources and coda-host.js.
 // The Node test driver plays the part of the host, including network and WebView.
 #include <stdio.h>
 #include <stdlib.h>

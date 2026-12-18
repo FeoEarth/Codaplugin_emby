@@ -107,7 +107,13 @@ async function run(browser, platform) {
     }
     if (url.pathname.endsWith('/Views')) return result([{ Id: 'lib', CollectionType: 'movies', Name: 'Movies' }]);
     if (url.pathname.endsWith('/Items')) return result([song, video]);
-    if (url.pathname.endsWith('/5/PlaybackInfo')) return trackInfo('mp4', 'aac');
+    if (url.pathname.endsWith('/5/PlaybackInfo')) {
+      if (mode === 'manual') return trackInfo('mp4', 'aac');
+      if (options.method === 'GET') return 404;
+      assert.equal(options.method, 'POST');
+      assert.equal(JSON.parse(body).AutoOpenLiveStream, false);
+      return trackInfo('matroska', 'aac', { SupportsTranscoding: false, MediaStreams: [{ Type: 'Video' }] });
+    }
     return standard(url);
   }
 
@@ -116,7 +122,7 @@ async function run(browser, platform) {
     switch (name) {
       case 'net.fetch': {
         const data = net(args);
-        return { status: data === 204 ? 204 : 200, headers: { 'Content-Type': 'application/json' },
+        return { status: typeof data === 'number' ? data : 200, headers: { 'Content-Type': 'application/json' },
           body: [...Buffer.from(JSON.stringify(data))], url: arg.url };
       }
       case 'ui.openPage':
@@ -196,7 +202,8 @@ async function run(browser, platform) {
     assert.equal(new URL(audio.url).pathname, '/proxy/emby/Audio/4/stream.flac');
     assert.equal(new URL(audio.url).searchParams.get('api_key'), authenticated.AccessToken);
     const movie = await call('playback.audio', 'getAudioSource', [items[1], 'standard']);
-    assert.equal(new URL(movie.url).pathname, '/proxy/emby/Videos/5/stream.mp4');
+    assert.equal(new URL(movie.url).pathname, '/proxy/emby/Videos/5/stream.' + (mode === 'manual' ? 'mp4' : 'mkv'));
+    assert.equal(new URL(movie.url).searchParams.get('Static'), 'true');
     assert.equal(movie.boundedRanges, undefined);
     await call('auth', 'logout', []);
     await call('auth', 'revoke', [s]);
