@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { identifier, itemKey, itemId, label, query } from './api.js';
+import { SECTION_SIZE, recentReads, sectionCards, sectionId, sectionShelves } from './sections.js';
 
 const FIELDS = 'ChildCount,Overview,DateCreated';
 const MUSIC = { IncludeItemTypes: 'Audio' };
@@ -10,6 +11,9 @@ const PLAYLISTS = { IncludeItemTypes: 'Playlist' };
 const NEW = { SortBy: 'DateCreated,SortName', SortOrder: 'Descending' };
 const ORDER = { SortBy: 'ParentIndexNumber,IndexNumber,SortName' };
 const PAGE_SIZE = 200;
+const LIGHT = { EnableUserData: false, EnableImageTypes: 'Primary', ImageTypeLimit: 1 };
+const SHELVES = [{ id: 'views', title: '媒体库' }, { id: 'lists', title: '歌单' },
+  { id: 'favorites', title: '收藏的歌单' }];
 
 function cover(s, row) {
   const own = row.ImageTags?.Primary;
@@ -75,7 +79,7 @@ function playlist(s, row) {
 
 // Synthetic lists only carry IDs. Requests derive their parents and filters here,
 // never from a URL, an Emby file path or arbitrary opaque data in a saved queue.
-function libraryViews(s, views) {
+function libraryViews(s, views, android) {
   const lists = [];
   for (const view of views) {
     const type = view.CollectionType?.toLowerCase();
@@ -92,6 +96,8 @@ function libraryViews(s, views) {
     lists.unshift({ id: itemKey(s, 'music', 'all'), title: '全部音乐', isOwned: false });
   if (!lists.some(x => x.id.includes('.video.')))
     lists.push({ id: itemKey(s, 'video', 'all'), title: '听视频', isOwned: false });
+  if (android) for (const list of lists)
+    list.subtitle = '最近 ' + SECTION_SIZE + ' 项 · 更多分段见探索';
   return lists;
 }
 
@@ -104,6 +110,7 @@ export function library(coda, use) {
   // Some video-only servers expose MusicArtist via user items but omit /Artists.
   // Remember a successful fallback for this login only.
   const userArtists = new WeakSet();
+  const readRecent = recentReads();
 
   // All endpoints run as the selected ordinary user. Album/artist and playlist
   // details have different pagination contracts in Android's v1 adapter.
@@ -111,6 +118,8 @@ export function library(coda, use) {
     const user = '/Users/' + s.uid;
     const path = user + '/Items';
     const fail = () => { throw coda.sources.error('invalid-response', 'Emby 返回的列表或条目标识无效。'); };
+    const id = (item, type) => itemId(coda, s, item, type);
+    const memo = (key, load, ttl) => readRecent(s, key, load, ttl);
 
     async function page(map, filters, limit, offset = 0, endpoint = path) {
       const size = limitOf(limit);
@@ -119,7 +128,7 @@ export function library(coda, use) {
       const params = {
         ...(inPlaylist ? {} : { Recursive: true, SortBy: 'SortName', SortOrder: 'Ascending' }),
         ...(endpoint === path ? {} : { UserId: s.uid }),
-        Fields: map === song ? 'DateCreated' : FIELDS,
+        Fields: map === song ? 'DateCreated' : FIELDS, ...LIGHT,
         ...filters, StartIndex: start, Limit: size
       };
       let data;
@@ -177,14 +186,52 @@ export function library(coda, use) {
       return { songs: items, hasMore, total, offset };
     }
 
-    async function viewRows() {
-      const result = await get(user + '/Views');
-      if (!Array.isArray(result.Items)) fail();
-      return result.Items;
+    function viewRows() {
+      return memo('views', async () => {
+        const result = await get(user + '/Views');
+        if (!Array.isArray(result.Items)) fail();
+        return result.Items.map(({ Id, Name, CollectionType, ImageTags }) => ({ Id, Name, CollectionType, ImageTags }));
+      }, 90000);
     }
 
-    const views = async () => libraryViews(s, await viewRows());
-    return { page, all, detail, collection, viewRows, views, id: (item, type) => itemId(coda, s, item, type) };
+    const views = async () => libraryViews(s, await viewRows(), android);
+    const section = item => sectionId(coda, item, id);
+    const invalidSection = () => coda.sources.error('invalid-argument', '请刷新当前账号的媒体库。');
+    const sectionFilters = ({ kind, parent }) => ({
+      ...(kind === 'music' ? MUSIC : kind === 'video' ? VIDEO : TRACKS),
+      ...NEW, ParentId: parent === 'all' ? undefined : parent
+    });
+
+    function count(item) {
+      const part = section(item);
+      return memo('count:' + part.kind + ':' + part.parent, async () => {
+        const result = await page(song, sectionFilters(part), 1);
+        if (!result.items.length) return 0;
+        return result.total >= result.items.length ? result.total : undefined;
+      }, 90000);
+    }
+
+    function block(item, index) {
+      const part = section(item);
+      const key = part.kind + ':' + part.parent;
+      const start = (index ?? part.index) * SECTION_SIZE;
+      return memo('block:' + key + ':' + start, async () => {
+        const filters = sectionFilters(part);
+        const items = [];
+        let offset = start, hasMore;
+        do {
+          const remaining = start + SECTION_SIZE - offset;
+          const batch = await page(song, filters, remaining, offset);
+          if (batch.total > 0) memo('count:' + key, () => batch.total, 90000);
+          items.push(...batch.items.slice(0, remaining));
+          offset = batch.nextOffset;
+          hasMore = batch.hasMore;
+        } while (hasMore && offset < start + SECTION_SIZE);
+        return { items, hasMore };
+      });
+    }
+
+    return { page, all, detail, collection, viewRows, views, id, count, block, invalidSection, memo };
   }
 
   const read = fn => (...args) => use((s, get) => fn(client(s, get), ...args));
@@ -204,16 +251,19 @@ export function library(coda, use) {
     const recent = (filters, limit = 12) => optional(db.page(song, {
       ...filters, ...NEW, EnableTotalRecordCount: false
     }, limit).then(page => page.items));
-    const [views, trending] = await Promise.all([optional(db.viewRows()), recent(MUSIC)]);
-    const playlists = views && libraryViews(s, views);
+    const music = recent(MUSIC);
+    const views = await optional(db.viewRows());
+    const playlists = views && libraryViews(s, views, android);
     // Avoid a recursive sort of every episode on large servers. Sample one
     // movie and one TV library. All libraries remain available in playlists.
     const parents = ['movies', 'tvshows', 'musicvideos', 'homevideos', 'videos']
       .map(type => views?.find(v => v.CollectionType?.toLowerCase() === type && identifier(v.Id))?.Id)
       .filter(Boolean).slice(0, 2);
-    const batches = parents.length
-      ? await Promise.all(parents.map(ParentId => recent({ ...VIDEO, ParentId }, 12 / parents.length)))
-      : [await recent(VIDEO)];
+    const [trending, ...batches] = await Promise.all([music, ...(parents.length
+      ? parents.map(ParentId => recent({ ...VIDEO, ParentId }, 12 / parents.length))
+      : [recent(VIDEO)])]);
+    if (trending?.length === 0 && views?.length && !views.some(v => v.CollectionType === 'music'))
+      db.memo('no-music', () => true);
     const videos = batches.some(Boolean) ? batches.filter(Boolean).flat() : undefined;
     return { trending, videos, playlists };
   }
@@ -240,7 +290,7 @@ export function library(coda, use) {
       playlistSectionTitle: '媒体库与歌单',
       likedSongsAlwaysAvailable: true,
       getUserPlaylists: read(async db => {
-        const [views, lists] = await Promise.all([db.views(), db.all(playlist, PLAYLISTS)]);
+        const [views, lists] = await Promise.all([db.views(), db.memo('lists', () => db.all(playlist, PLAYLISTS))]);
         return [...views, ...lists];
       }),
       getLikedSongs: read(db => db.all(song, { ...TRACKS, IsFavorite: true })),
@@ -249,12 +299,18 @@ export function library(coda, use) {
     },
     'catalog@1': {
       getPlaylistDetail: read(async (db, item, limit, offset) => {
+        if (android && String(item?.id || '').split('.')[1] !== 'list') {
+          const { items } = await db.block(item);
+          const card = { id: item.id, title: item.title, isOwned: false, trackCount: items.length };
+          return { playlist: card, songs: items, total: items.length, offset: 0, hasMore: false };
+        }
         const id = db.id(item, 'list|music|video|mixed');
         const kind = item.id.split('.')[1];
         if (kind === 'list') {
           const [info, tracks] = await Promise.all([
-            offset > 0 ? { id: item.id } : db.detail(item, 'list', playlist),
-            db.collection({}, '/Playlists/' + id + '/Items', limit, offset)
+            offset > 0 ? { id: item.id } : db.memo('card:' + id, () => db.detail(item, 'list', playlist)),
+            db.memo('tracks:' + id + ':' + limitOf(limit) + ':' + (offset || 0),
+              () => db.collection({}, '/Playlists/' + id + '/Items', limit, offset))
           ]);
           return { playlist: info, ...tracks, isOwned: false, isSubscribed: true };
         }
@@ -284,15 +340,26 @@ export function library(coda, use) {
         db.page(album, { ...ALBUMS, ArtistIds: db.id(item, 'artist') }, limit, offset))
     },
     'coda.browse@1': {
-      getNewAlbums: read(async (db, limit, offset) => (await db.page(album, { ...ALBUMS, ...NEW }, limit, offset)).items),
-      getTopArtists: read(async (db, limit) => (await db.page(artist, MUSIC, limit, 0, '/Artists')).items),
+      getNewAlbums: read(async (db, limit, offset) => await db.memo('no-music') ? [] :
+        (await db.page(album, { ...ALBUMS, ...NEW }, limit, offset)).items),
+      getTopArtists: read(async (db, limit) => await db.memo('no-music') ? [] :
+        (await db.page(artist, MUSIC, limit, 0, '/Artists')).items),
       getCategoryPlaylists: read((db, category, order, limit, offset) =>
         db.page(playlist, PLAYLISTS, limit, offset))
     },
     'explore@1': {
-      shelves: [{ id: 'views', title: '媒体库' }, { id: 'lists', title: '歌单' },
-        { id: 'favorites', title: '收藏的歌单' }],
+      shelves: SHELVES,
+      getShelves: read(async db => android ? [...SHELVES, ...sectionShelves(await db.views())] : SHELVES),
       getSectionItems: read(async (db, key, offset = 0, limit) => {
+        if (android && !SHELVES.some(shelf => shelf.id === key))
+          return sectionCards(db, key, offset, limitOf(limit));
+        if (key === 'lists' || key === 'favorites') {
+          const lists = await db.memo('lists');
+          if (lists && (key === 'lists' || !lists.length)) {
+            const end = offset + limitOf(limit);
+            return { items: lists.slice(offset, end), total: lists.length, hasMore: end < lists.length };
+          }
+        }
         if (key === 'favorites') return db.page(playlist, { ...PLAYLISTS, IsFavorite: true }, limit, offset);
         if (key !== 'views') return db.page(playlist, PLAYLISTS, limit, offset);
         const views = await db.views();

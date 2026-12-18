@@ -10,8 +10,9 @@ function tier(codec, stream, bitrate) {
 
 const portable = ['aac', 'mp3', 'flac', 'opus', 'vorbis', 'alac'];
 const codecOf = stream => String(stream?.Codec || '').toLowerCase();
+const videoContainers = ['mp4', 'm4v', 'mov', 'mkv', 'webm', 'ts', 'mts', 'm2ts'];
 
-function candidate(source, song, s, id) {
+function candidate(source, song, s, id, playSession) {
   if (!identifier(source?.Id) || source.IsInfiniteStream || source.RequiresOpening ||
       source.RequiresClosing || source.ServerId && source.ServerId !== s.serverId ||
       source.ItemId != null && identifier(source.ItemId) !== id) return null;
@@ -35,19 +36,24 @@ function candidate(source, song, s, id) {
   // audio track and can seek using the original container's sample table.
   const original = !video && ['flac', 'mp3'].includes(container) && codec === container;
   const compatible = video
-    ? s.video !== 'audio' && ['mp4', 'm4v', 'mov', 'mkv', 'webm'].includes(container)
+    ? s.video !== 'audio' && videoContainers.includes(container)
     : ['m4a', 'mp4', 'ogg', 'opus', 'wav'].includes(container) &&
       ['aac', 'alac', 'mp3', 'flac', 'vorbis', 'opus', 'pcm_s16le', 'pcm_s24le'].includes(codec);
+  const local = !source.IsRemote && (!source.Protocol || source.Protocol === 'File');
+  // The storage protocol may describe Emby's upstream. Never open its Path.
+  // Remote storage requires an explicit grant on the authenticated server.
+  const url = video && compatible ? originalVideoUrl(s, id, source, playSession, container) : undefined;
   if ((original || compatible) && source.SupportsDirectStream !== false &&
-      !source.IsRemote && (!source.Protocol || source.Protocol === 'File')) {
+      (local || (url && source.SupportsDirectStream === true))) {
     // Some servers disable all transcoding. Let capable devices try Dolby,
     // DTS and other native formats, after exhausting more portable versions.
-    const nativeOnly = video && !portable.includes(codec);
+    const nativeOnly = video && (!portable.includes(codec) || ['ts', 'mts', 'm2ts'].includes(container));
     if (!nativeOnly || source.SupportsTranscoding === false)
-      return { ...base, stream, codec, direct: true, rank: original ? 0 : nativeOnly ? 2 : 1 };
+      return { ...base, stream, codec, url, direct: true,
+        rank: original ? 0 : nativeOnly ? 3 : video && !portable.includes(codecOf(audio[0])) ? 2 : 1 };
   }
   if (source.SupportsTranscoding === false) return null;
-  return { ...base, stream: preferred, direct: false, rank: 3 };
+  return { ...base, stream: preferred, direct: false, rank: 4 };
 }
 
 // An Emby server can issue a playback grant for /videos/{id}/original.ext
@@ -55,7 +61,7 @@ function candidate(source, song, s, id) {
 // a file path, or a redirect. Keep the user's reverse proxy prefix intact.
 function originalVideoUrl(s, id, source, playSession, format) {
   const value = source.DirectStreamUrl;
-  if (typeof value !== 'string' || value.length > 8192 || /[\\#\s\x00-\x1f\x7f]/.test(value)) return;
+  if (!playSession || typeof value !== 'string' || value.length > 8192 || /[\\#\s\x00-\x1f\x7f]/.test(value)) return;
   const relative = value.startsWith(s.base + '/') ? value.slice(s.base.length) : value;
   const match = /^\/?(?:emby\/)?(videos\/([\w-]+)\/original\.([a-z0-9]+))\?([^?]+)$/i.exec(relative);
   if (!match || match[2] !== id || match[3].toLowerCase() !== format) return;
@@ -75,14 +81,55 @@ function originalVideoUrl(s, id, source, playSession, format) {
   if (source.AddApiKeyToDirectStreamUrl === true) return url + '&api_key=' + encodeURIComponent(s.accessToken);
 }
 
-async function selectSource(coda, s, get, song) {
+// Keep only outstanding requests. Repeated native probes must be able to
+// acquire a new grant after rejection, even if the old URL still looks valid.
+function playbackInfo(pending, s, get, id, refresh) {
+  let calls = pending.get(s);
+  if (!calls) pending.set(s, calls = new Map());
+  if (!refresh && calls.has(id)) return calls.get(id);
+  const request = get('/Items/' + id + '/PlaybackInfo', { UserId: s.uid })
+    .finally(() => { if (calls.get(id) === request) calls.delete(id); });
+  calls.set(id, request);
+  return request;
+}
+
+// Android PlaybackDuration.matches rejects another cut of the same film
+// before opening its URL. Avoid picking that cut just because it is smaller.
+function matchesDuration(expected, actual) {
+  if (!(expected > 0)) return true;
+  const tolerance = Math.min(Math.max(2000, Math.floor(expected / 33)),
+    Math.max(125, Math.floor(expected / 15)), 5000);
+  return Math.abs(expected - actual) <= tolerance;
+}
+
+function versionOrder(a, b, android, duration) {
+  if (android && a.video && b.video) {
+    const match = Number(matchesDuration(duration, b.durationMs)) - Number(matchesDuration(duration, a.durationMs));
+    if (match) return match;
+  }
+  if (a.rank !== b.rank || !a.video || !b.video) return a.rank - b.rank;
+  if (android && a.direct && b.direct) {
+    // An MP4's sample tables may exceed Android's probe budget. Matroska
+    // usually carries track metadata and duration in its opening elements.
+    const compact = v => v.container === 'mkv' || v.container === 'webm';
+    if (compact(a) !== compact(b)) return compact(a) ? -1 : 1;
+  }
+  // An original video carries the entire picture. For otherwise equivalent
+  // editions prefer the smaller transfer, preserving server order on ties.
+  const bytes = m => m.source.Size > 0 ? m.source.Size : Number.MAX_SAFE_INTEGER;
+  return bytes(a) - bytes(b);
+}
+
+async function selectSource(coda, pending, s, get, song) {
   const id = itemId(coda, s, song, 't');
-  const info = await get('/Items/' + id + '/PlaybackInfo', { UserId: s.uid });
+  const info = await playbackInfo(pending, s, get, id, song.refreshAudio === true);
   if (info.ErrorCode) throw coda.sources.error('rejected', 'Emby 拒绝了播放请求，请检查账号权限。');
   if (!Array.isArray(info.MediaSources))
     throw coda.sources.error('invalid-response', 'Emby 没有返回媒体源列表。');
-  const choice = info.MediaSources.map(m => candidate(m, song, s, id)).filter(Boolean)
-    .sort((a, b) => a.rank - b.rank)[0];
+  const android = coda.device.platform === 'android';
+  const playSession = identifier(info.PlaySessionId);
+  const choice = info.MediaSources.map(m => candidate(m, song, s, id, playSession)).filter(Boolean)
+    .sort((a, b) => versionOrder(a, b, android, song.durationMs))[0];
   if (!choice && s.video === 'audio' && song.data?.video && info.MediaSources.length &&
       info.MediaSources.every(m => m?.SupportsTranscoding === false))
     throw coda.sources.error('unsupported', '服务器不允许转码，请重新登录并取消「听视频时只传音频」。');
@@ -95,10 +142,16 @@ async function selectSource(coda, s, get, song) {
   const title = direct ? (video ? '视频原声' : '原音') : 'Emby 转码';
   const metadata = { title, format, quality, durationMs, bitrate };
   if (direct && Number.isSafeInteger(source.Size) && source.Size > 0) metadata.size = source.Size;
-  return { id, source, stream, direct, video, playSession: identifier(info.PlaySessionId), metadata };
+  // Android PluginByteRanges seeds MediaExtractor with a single 100 KiB
+  // prefix, reused on first open. It strictly checks each 206 against size.
+  // HTTP, transcodes, and unknown sizes must keep normal v1 transport.
+  if (video && metadata.size && android && s.base.startsWith('https://'))
+    metadata.boundedRanges = true;
+  return { id, source, stream, direct, url: choice.url, playSession, metadata };
 }
 
 export function playback(coda, use) {
+  const pending = new WeakMap();
   return {
     namesOwnTiers: true,
     // Android checks these even if a user has enabled generic plugin downloads.
@@ -106,17 +159,14 @@ export function playback(coda, use) {
     timeoutMs: 30000,
     qualityOptions(song) {
       return use(async (s, get) => {
-        const { metadata: { title, format, quality } } = await selectSource(coda, s, get, song);
+        const { metadata: { title, format, quality } } = await selectSource(coda, pending, s, get, song);
         return [{ title: title + ' · ' + format.toUpperCase(), quality }];
       });
     },
     getAudioSource(song) {
       return use(async (s, get) => {
-        const { id, source, stream, direct, video, playSession, metadata } = await selectSource(coda, s, get, song);
-        if (direct && video) {
-          const url = originalVideoUrl(s, id, source, playSession, metadata.format);
-          if (url) return { url, ...metadata };
-        }
+        const { id, source, stream, direct, url: grant, playSession, metadata } = await selectSource(coda, pending, s, get, song);
+        if (grant) return { url: grant, ...metadata };
         const params = {
           UserId: s.uid, DeviceId: s.deviceId, MediaSourceId: source.Id,
           PlaySessionId: playSession || coda.codec.hex.encode(coda.crypto.randomBytes(16)),

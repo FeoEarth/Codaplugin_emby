@@ -2,6 +2,38 @@
 
 本次只修改插件仓库。Android 以实际插件加载器、JS 运行时、网络策略和播放器实现为准。下表区分已运行的测试与静态核对。
 
+## 1.0.2 视频探测与大库浏览
+
+| 验证 | 结果 |
+| --- | --- |
+| 发布包 | 44/44 项回归通过。涵盖大库分段、重复调用合并、失败重试、账号隔离、原片授权、版本时长匹配和分段读取的启用条件 |
+| Android 脚本与登录页 | 用 Android 仓库的 QuickJS 和 `coda-host.js` 运行安装包，11 次调用通过，含分组导航及原片地址。Chromium 的三种尺寸均通过 |
+| 列表 | 模拟 14,017 项的库分为 281 组。并发打开首组只查询一次，最后一组能取到第 14,001 至 14,017 项。另测服务器限制单页条数、不返回总数和实际歌单的重复曲目 |
+| 远端普通账号 | 开发期间实测匿名化统计，打开一个大型视频库的首组 50 项约 1.26 秒，下一组约 1.04 秒，两个同时打开首组的调用合并为一次查询。随后调整了请求字段。这是单次观测，耗时取决于服务器和网络 |
+| 远端播放 | 登录、列表及 `PlaybackInfo` 成功。该账号禁止音视频转码，原片请求收到 HTTP 429 和 `concurrency_limit`。测试会话已登出。未能在该服务验证新版的连续播放和拖动 |
+
+### Android 16 原生媒体测试
+
+Android API 36 x86_64 模拟器运行 [Probe.kt](test/Probe.kt)，直接编入只读 Android 源码中的 `BoundedAudioRangeReader.kt`。用 FFmpeg 合成文件模拟范围响应，调用系统 `MediaExtractor` 读取第一条音轨。表中次数含首次读取。最后一列以不限制读取的完整本地文件做对照，跳至第 87 秒后用 `MediaCodec` 检查是否解出非静音 PCM。
+
+| 样本 | 4 KiB 起读 | 100 KiB 起读 | 完整文件跳转和解码 |
+| --- | --- | --- | --- |
+| MKV，AAC + E-AC-3，122 秒及约 42 分钟 | 均 5 次，识别 AAC 及正确时长 | 均 2 次，识别 AAC 及正确时长 | 两者均在 87.018 秒通过 |
+| MP4，AAC，122 秒 | 5 次，正确 | 2 次，正确 | 86.997 秒通过 |
+| MP4，AAC，约 42 分钟 | 未识别音轨 | 未识别音轨 | 86.997 秒通过 |
+| TS，AAC，122 秒 | 读到约 6 秒时长 | 同左 | 未跳到目标位置 |
+| M2TS，AAC，122 秒 | 未识别音轨 | 未识别音轨 | 未识别音轨 |
+| MP3、FLAC，122 秒 | 均读到正确时长 | 均读到正确时长 | 两者均通过 |
+
+插件只为 Android 上大小已知的 HTTPS 直出视频设置 `boundedRanges`。音频仍用原传输方式。以上试验覆盖系统提取与解码，未运行完整 Coda APK、Media3 网络播放或操作设备进度条。模拟器未计入真实网络延迟。TS 和 M2TS 在服务器不允许转码时可交给设备尝试，仍可能无法通过宿主校验。
+
+### 宿主边界
+
+- 核对的 Android 源码为应用 0.1.7（构建 12），另查阅公开构建 11。两份均支持 `PluginByteRanges`。不同构建可通过 `media.range.confirmed` 事件核对是否通过首次范围响应校验。此事件只能说明响应合规。
+- `PluginAudio` 的常规原生探测有 8 秒上限。`OfficialAudio` 的容器补读期限为探测开始后 6 秒。改用 100 KiB 起读可以减少往返，余下约 32 KiB 补读空间，总预算不变。宿主核对每次 206 的范围和总大小，首段可复用于起播。后续按需读取至多 256 KiB 一段。大索引、慢服务器、错误的文件大小和设备缺少解码器均可能阻止播放。
+- `PluginPolicy` 将 `no-stream` 和 `not-found` 显示为「没有可用的完整音源」。原生校验失败、网络超时和服务端限流是独立的失败路径。插件无法代替宿主通过音频校验，也无法提高服务器并发上限。
+- `ScriptCollectionTracks` 会读完显式分页才返回详情。因此插件在 Android 将媒体库按 50 项拆为独立列表，由 `ScriptDiscovery` 的动态栏目分页展示。真实 Emby 歌单保留原有分页。映射后的列表数据在当前会话中缓存约 30 秒，库目录和计数约 90 秒，最多 24 个缓存项。失败查询可立即重试，播放授权只合并正在进行的查询。
+
 ## 1.0.1 视频兼容性修复
 
 本次针对普通账号允许原片直出、没有转码权限的服务器验证。测试只在内存中处理远端媒体信息，仓库中的样例均为合成数据。
@@ -78,5 +110,18 @@ CODA_ANDROID=../Coda_Android npm run test:ui
 ```
 
 [真实 Emby 集成测试](test/android.js)另需 FFmpeg 和 ffprobe。测试脚本只接收回环测试服务，会读取短样本的完整流并登出。用临时普通用户搭建独立媒体库，准备标题含 `Coda` 的上述四类文件，专辑、歌手与歌单名称含 `Test`，收藏曲目、专辑和歌手，确保所有测试库和歌单都非空。设置 `EMBY_TEST_URL`、`EMBY_TEST_USER`、`EMBY_TEST_PASSWORD` 后运行 `npm run test:android`。HTTPS 测试通过 `NODE_EXTRA_CA_CERTS` 指定测试 CA。不要提交凭证或使用生产媒体库。
+
+如要复现 Android 媒体提取试验，请使用单独的 API 36 模拟器和至少 90 秒的合成样本。在 `media/` 放入样本，长样本可将 122 秒的短片用 FFmpeg 的 `-stream_loop 20 -c copy` 重封装，MP4 另加 `-movflags +faststart`。测试用 Kotlin 2.2.21、Android SDK Platform 36 及 Build Tools 36。将 `ANDROID_SERIAL` 指向模拟器，将 `d8` 和 `adb` 加入 PATH，设置 `KOTLIN_HOME`、`ANDROID_HOME` 和只读源码目录 `CODA_ANDROID` 后执行以下命令。
+
+```sh
+sdkjar="$ANDROID_HOME/platforms/android-36/android.jar"
+reader="$CODA_ANDROID/app/src/main/java/org/feoearth/coda/BoundedAudioRangeReader.kt"
+work=$(mktemp -d)
+"$KOTLIN_HOME/bin/kotlinc" -jvm-target 1.8 -classpath "$sdkjar" "$reader" test/Probe.kt -d "$work/probe.jar"
+d8 --release --min-api 26 --lib "$sdkjar" "$work/probe.jar" "$KOTLIN_HOME/lib/kotlin-stdlib.jar" --output "$work/probe.zip"
+remote=$(adb shell mktemp -d /data/local/tmp/embyprobe.XXXXXX)
+adb push "$work/probe.zip" media "$remote/"
+adb shell "cd '$remote' && CLASSPATH=./probe.zip app_process / org.feoearth.coda.ProbeKt media/*"
+```
 
 设备验收时可用两个同名账号连接不同服务，分别播放相同条目 ID 的媒体，切换账号并恢复队列。用直出 MP3、FLAC 和 MP4 分别前后拖动，检查暂停、锁屏续播和进度。再验证 Connect 选服、重启恢复及撤销后失效。

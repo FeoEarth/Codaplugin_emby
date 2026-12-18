@@ -17,7 +17,7 @@ https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/main/index.json
 
 已安装旧版时，打开「设置 → 插件 → 检查更新」，在「可更新」中选择 Emby。更新后如需恢复会话，请在插件详情中点账号旁的「使用」。
 
-也可下载 [v1.0.1 安装包](https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/v1.0.1/emby.codaplugin) 后用文件导入。可用 [SHA256SUMS](https://github.com/FeoEarth/Codaplugin_emby/blob/v1.0.1/SHA256SUMS) 校验。优先使用支持交互登录的新版 Android 宿主和最新的 Android System WebView。
+也可下载 [v1.0.2 安装包](https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/v1.0.2/emby.codaplugin) 后用文件导入。可用 [SHA256SUMS](https://github.com/FeoEarth/Codaplugin_emby/blob/v1.0.2/SHA256SUMS) 校验。优先使用支持交互登录的新版 Android 宿主和最新的 Android System WebView。
 
 ## 登录
 
@@ -37,6 +37,8 @@ https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/main/index.json
 
 在搜索中选 Emby。歌曲结果包含带 **【视频】** 标记的视频。也可在「媒体库与歌单」中进入「音乐库」或「听视频」直接播放。专辑、歌手、歌单及当前账号的收藏均为只读。插件不会修改收藏、编辑歌单或向 Emby 写回播放进度，不提供下载或直播。
 
+**Android 大库浏览**　从 1.0.2 起，「媒体库与歌单」中的媒体库入口只打开最近 50 项。要看更早的内容，进入「探索」，选同名的 Emby 媒体库，按「1–50」「51–100」等分组打开。也可直接搜索片名或歌名。分组按最近添加时间排列，入库新内容后位置可能变化。你在 Emby 创建的歌单保留完整顺序和重复项，大歌单仍会受网络速度影响。
+
 | 播放方式 | 流量与拖动进度 |
 | --- | --- |
 | 音乐 | 优先直出 MP3 / FLAC。由 Coda 原生播放器控制暂停、队列和拖动。 |
@@ -45,9 +47,15 @@ https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/main/index.json
 
 **如果服务器禁止转码**，请保持「听视频时只传音频」未勾选。旧版已勾选的账号需要重新登录修改。新版登录时检测到该限制会提供「使用原片听视频」和「保留只传音频」两个选项。只有选择使用原片才会接收视频流。
 
-1.0.1 支持服务器签发的同站原片播放地址，并检查所有内置音轨。建议先试带 AAC 音轨的 MP4 或 MKV。只有杜比、TrueHD 或 DTS 音轨的文件需要设备具备相应解码能力，实际选轨由播放器决定。首页展示部分视频库的样本，全部媒体库仍可从「媒体库与歌单」进入。
+建议先试**第一条内置音轨为 AAC 的 MKV**。同一视频有多个版本时，Android 版优先匹配条目时长和常见的第一条音轨，再优先选择更容易读到时长的 MKV 或 WebM，其次考虑文件大小。实际选轨由播放器决定。只有杜比、TrueHD 或 DTS 音轨的文件需要设备具备相应解码能力。
 
 直出依赖播放器支持容器与音轨，反代要保留 `Range` 请求、`206 Partial Content` 和 `Content-Range`。不兼容的音视频会在服务器允许时尝试转码。播放失败时可先检查网络授权和 Emby 播放权限。
+
+### 播放报错时
+
+- **「没有可用的完整音源」**　当前 Android 会把没有可选流或找不到资源显示为这句话。先从最新搜索结果打开条目，确认该账号允许播放、所选模式可用，而且文件含内置音轨。插件只接受已登录服务器核发且与当前播放会话匹配的原片地址，不会直接打开远端存储路径。
+- **超时或音频校验失败**　1.0.2 对大小已知的 HTTPS 视频直出启用 Android 分段读取。宿主仍需在限定时间和字节数内识别音轨并核对时长。部分长 MP4、TS、M2TS 以及不支持范围请求的反代可能无法通过。原片还需要持续传输视频数据，网络慢时仍会缓冲。
+- **HTTP 429**　如果服务器说明已达到播放并发上限，请先停止自己其他设备的播放，等服务器释放会话后再试。短时间内反复点播可能延长等待。其他类型的限流请遵循服务器的重试提示。
 
 ## 网络授权
 

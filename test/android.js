@@ -71,6 +71,14 @@ try {
   }
 
   function demo(url) {
+    if (url.pathname.endsWith('/Views'))
+      return result([{ Id: '8', CollectionType: 'tvshows', Name: 'Test' }]);
+    if (url.searchParams.get('ParentId') === '8') {
+      const start = Number(url.searchParams.get('StartIndex'));
+      const size = Math.min(Number(url.searchParams.get('Limit')), 51 - start);
+      const Items = Array.from({ length: size }, (_, i) => ({ ...video, Id: String(10 + start + i) }));
+      return { Items, TotalRecordCount: 51 };
+    }
     if (url.pathname.endsWith('/Items')) return result([song, video]);
     if (!url.pathname.endsWith('/Items/5/PlaybackInfo')) return standard(url);
     return trackInfo('mkv', 'eac3', {
@@ -138,6 +146,16 @@ try {
   const songs = await call('search', 'searchSongs', 'Coda', 20, 0);
   assert.ok(songs.items.length);
   const targets = songs.items;
+  if (!live) {
+    const shelves = await call('explore', 'getShelves');
+    const shelf = shelves.find(item => item.id.endsWith('.video.8'));
+    const groups = await call('explore', 'getSectionItems', shelf.id, 0, 20);
+    assert.equal(groups.items.length, 2);
+    const last = await call('catalog', 'getPlaylistDetail', { id: groups.items[1].id }, 200, 0);
+    assert.equal(last.hasMore, false);
+    assert.equal(last.songs.length, 1);
+    assert.match(last.songs[0].id, /\.t\.60$/);
+  }
   if (live) {
     const views = await call('library', 'getUserPlaylists');
     const liked = await call('library', 'getLikedSongs');
@@ -164,6 +182,7 @@ try {
     assert.ok(url.searchParams.has('api_key'));
     if (!live) {
       assert.equal(url.pathname, track.data.video ? '/proxy/emby/videos/5/original.mkv' : '/proxy/emby/Audio/4/stream.flac');
+      assert.equal(source.boundedRanges, track.data.video ? true : undefined);
       continue;
     }
     await verifyStream(source, url);
@@ -188,7 +207,7 @@ try {
 }
 
 async function verifyStream(source, url) {
-  const direct = url.searchParams.get('Static') === 'true';
+  const direct = url.searchParams.get('Static') === 'true' || /\/original\./i.test(url.pathname);
   const data = await fetch(url, { headers: { Range: 'bytes=200000-204095' }, redirect: 'error',
     signal: AbortSignal.timeout(15000) });
   let range;
