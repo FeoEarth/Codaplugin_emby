@@ -57,6 +57,7 @@ export function host(handler = standard, actions = [user], platform = 'android')
           url, runScript: async name => { page.file = name; },
           show: async () => { page.visible = true; },
           evaluate: async (command, values) => {
+            if (command.includes('document.contentType')) return values.expected === url;
             if (command.includes('dismissed')) return false;
             forms.push(values);
             return structuredClone(actions.shift() || null);

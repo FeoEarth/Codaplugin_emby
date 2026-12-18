@@ -29,7 +29,7 @@ try {
     const next = async (rows = [], error = '') => {
       await page.evaluate(({ rows, error }) => {
         window.action = window.codaEvaluate ?
-          window.codaEvaluate('submit', 'return window.embyLogin.next(rows, error, android)', { rows, error, android: true }, false)
+          window.codaEvaluate('submit', 'return window.embyLogin.next(rows, error, android, apple)', { rows, error, android: true, apple: false }, false)
             .then(() => window.answers.submit) : window.embyLogin.next(rows, error, true);
       }, { rows, error });
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

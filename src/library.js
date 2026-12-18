@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { identifier, itemKey, itemId, label, query } from './api.js';
+import { identifier, isApple, itemKey, itemId, label, query } from './api.js';
 import { SECTION_SIZE, recentReads, sectionCards, sectionId, sectionShelves } from './sections.js';
 import { fileRate, rateLabel } from './transfer.js';
 
@@ -13,6 +13,7 @@ const NEW = { SortBy: 'DateCreated,SortName', SortOrder: 'Descending' };
 const ORDER = { SortBy: 'ParentIndexNumber,IndexNumber,SortName' };
 const EPISODES = { ...ORDER, IncludeItemTypes: 'Episode' };
 const PAGE_SIZE = 200;
+const READ_ONLY = { isOwned: false, isSubscribed: true, subscribable: false };
 const LIGHT = { EnableUserData: false, EnableImageTypes: 'Primary', ImageTypeLimit: 1 };
 const SHELVES = [{ id: 'views', title: '媒体库' }, { id: 'lists', title: '歌单' },
   { id: 'favorites', title: '收藏的歌单' }];
@@ -81,14 +82,14 @@ function playlist(s, row) {
   if (row.Type && row.Type !== 'Playlist') return null;
   return {
     id: itemKey(s, 'list', row.Id), title: label(row.Name), trackCount: row.ChildCount,
-    coverUrl: cover(s, row), description: label(row.Overview), isOwned: false, isSubscribed: true
+    coverUrl: cover(s, row), description: label(row.Overview), ...READ_ONLY
   };
 }
 
 function series(s, row) {
   if (row.Type !== 'Series') return null;
   return { id: itemKey(s, 'series', row.Id), title: '剧集 · ' + label(row.Name), coverUrl: cover(s, row),
-    isOwned: false, isSubscribed: true, trackCount: row.RecursiveItemCount };
+    ...READ_ONLY, trackCount: row.RecursiveItemCount };
 }
 
 // Some servers return Series folders even with IsFolder=false and
@@ -99,7 +100,7 @@ const isSeries = item => item.id.includes('.series.');
 
 // Synthetic lists only carry IDs. Requests derive their parents and filters here,
 // never from a URL, an Emby file path or arbitrary opaque data in a saved queue.
-function libraryViews(s, views, android) {
+function libraryViews(s, views, grouped) {
   const lists = [];
   for (const view of views) {
     const type = view.CollectionType?.toLowerCase();
@@ -109,14 +110,14 @@ function libraryViews(s, views, android) {
     lists.push({
       id: itemKey(s, kind, view.Id),
       title: (kind === 'video' ? '听视频 · ' : kind === 'music' ? '音乐库 · ' : '媒体库 · ') + label(view.Name),
-      coverUrl: cover(s, view), isOwned: false, isSubscribed: true
+      coverUrl: cover(s, view), ...READ_ONLY
     });
   }
   if (!lists.some(x => x.id.includes('.music.')))
-    lists.unshift({ id: itemKey(s, 'music', 'all'), title: '全部音乐', isOwned: false });
+    lists.unshift({ id: itemKey(s, 'music', 'all'), title: '全部音乐', ...READ_ONLY });
   if (!lists.some(x => x.id.includes('.video.')))
-    lists.push({ id: itemKey(s, 'video', 'all'), title: '听视频', isOwned: false });
-  if (android) for (const list of lists)
+    lists.push({ id: itemKey(s, 'video', 'all'), title: '听视频', ...READ_ONLY });
+  if (grouped) for (const list of lists)
     list.subtitle = '最近 ' + SECTION_SIZE + ' 项 · 更多分段见探索';
   return lists;
 }
@@ -127,6 +128,10 @@ function limitOf(limit) {
 
 export function library(coda, use) {
   const android = coda.device.platform === 'android';
+  const apple = isApple(coda);
+  // Apple asks for a whole playlist at once, Android drains every page.
+  // Keep synthetic library lists bounded on both hosts.
+  const grouped = android || apple;
   // Some video-only servers expose MusicArtist via user items but omit /Artists.
   // Remember a successful fallback for this login only.
   const userArtists = new WeakSet();
@@ -232,7 +237,7 @@ export function library(coda, use) {
       }, 90000);
     }
 
-    const views = async () => libraryViews(s, await viewRows(), android);
+    const views = async () => libraryViews(s, await viewRows(), grouped);
     const section = item => sectionId(coda, item, id);
     const invalidSection = () => coda.sources.error('invalid-argument', '请刷新当前账号的媒体库。');
     const sectionFilters = ({ kind, parent }) => ({
@@ -250,10 +255,24 @@ export function library(coda, use) {
       }, 90000);
     }
 
+    async function shelf(map, filters, limit, offset) {
+      const first = await page(map, filters, limit, offset);
+      if (!apple) return first;
+      // Swift always advances by the requested size. Account for servers
+      // that impose a smaller limit and return a total.
+      const end = offset + limitOf(limit);
+      let batch = first;
+      while (batch.hasMore && batch.nextOffset < end) {
+        batch = await page(map, filters, end - batch.nextOffset, batch.nextOffset);
+        first.items.push(...batch.items);
+      }
+      return { ...first, hasMore: batch.hasMore, nextOffset: batch.nextOffset };
+    }
+
     function shows(item, offset, limit) {
       const { parent } = section(item);
       return memo('shows:' + parent + ':' + offset + ':' + limit, () =>
-        page(series, { IncludeItemTypes: 'Series', ...NEW,
+        shelf(series, { IncludeItemTypes: 'Series', ...NEW,
           ParentId: parent === 'all' ? undefined : parent }, limit, offset));
     }
 
@@ -285,7 +304,7 @@ export function library(coda, use) {
       });
     }
 
-    return { page, all, detail, collection, viewRows, views, id, count, block, shows, invalidSection, memo };
+    return { page, all, detail, collection, viewRows, views, id, count, block, shows, shelf, invalidSection, memo };
   }
 
   const read = fn => (...args) => use((s, get) => fn(client(s, get), ...args));
@@ -307,7 +326,7 @@ export function library(coda, use) {
     }, limit).then(page => page.items));
     const music = recent(MUSIC);
     const views = await optional(db.viewRows());
-    const playlists = views && libraryViews(s, views, android);
+    const playlists = views && libraryViews(s, views, grouped);
     // Avoid a recursive sort of every episode on large servers. Sample one
     // movie and one TV library. All libraries remain available in playlists.
     const parents = ['movies', 'tvshows', 'musicvideos', 'homevideos', 'videos']
@@ -358,12 +377,12 @@ export function library(coda, use) {
           const parent = db.id(item, 'series');
           const tracks = await db.memo('episodes:' + parent + ':' + limitOf(limit) + ':' + (offset || 0),
             () => db.collection({ ...EPISODES, ParentId: parent }, undefined, limit, offset));
-          return { playlist: { id: item.id, title: item.title, isOwned: false }, ...tracks };
+          return { playlist: { id: item.id, title: item.title, ...READ_ONLY }, ...tracks, ...READ_ONLY };
         }
-        if (android && String(item?.id || '').split('.')[1] !== 'list') {
+        if (grouped && String(item?.id || '').split('.')[1] !== 'list') {
           const { items, title } = await db.block(item);
-          const card = { id: item.id, title: title || item.title, isOwned: false, trackCount: items.length };
-          return { playlist: card, songs: items, total: items.length, offset: 0, hasMore: false };
+          const card = { id: item.id, title: title || item.title, ...READ_ONLY, trackCount: items.length };
+          return { playlist: card, songs: items, total: items.length, offset: 0, hasMore: false, ...READ_ONLY };
         }
         const id = db.id(item, 'list|music|video|mixed');
         const kind = item.id.split('.')[1];
@@ -373,12 +392,12 @@ export function library(coda, use) {
             db.memo('tracks:' + id + ':' + limitOf(limit) + ':' + (offset || 0),
               () => db.collection({}, '/Playlists/' + id + '/Items', limit, offset))
           ]);
-          return { playlist: info, ...tracks, isOwned: false, isSubscribed: true };
+          return { playlist: info, ...tracks, ...READ_ONLY };
         }
         const filters = kind === 'music' ? MUSIC : kind === 'video' ? VIDEO : TRACKS;
         const tracks = await db.collection({ ...filters, ...NEW, ParentId: id === 'all' ? undefined : id },
           undefined, limit, offset);
-        return { playlist: { id: item.id, title: item.title, isOwned: false }, ...tracks };
+        return { playlist: { id: item.id, title: item.title, ...READ_ONLY }, ...tracks, ...READ_ONLY };
       }),
       getAlbumDetail: read(async (db, item, limit, offset) => {
         const filters = { ...MUSIC, ...ORDER, ParentId: db.id(item, 'album') };
@@ -410,10 +429,10 @@ export function library(coda, use) {
     },
     'explore@1': {
       shelves: SHELVES,
-      getShelves: read(async db => android ? [...SHELVES, ...sectionShelves(await db.views())] : SHELVES),
+      getShelves: read(async db => grouped ? [...SHELVES, ...sectionShelves(await db.views())] : SHELVES),
       getSectionItems: read(async (db, key, offset = 0, limit) => {
-        if (android && !SHELVES.some(shelf => shelf.id === key))
-          return sectionCards(db, key, offset, limitOf(limit));
+        if (grouped && !SHELVES.some(shelf => shelf.id === key))
+          return sectionCards(db, key, offset, limitOf(limit), apple);
         if (key === 'lists' || key === 'favorites') {
           const lists = await db.memo('lists');
           if (lists && (key === 'lists' || !lists.length)) {
@@ -421,8 +440,8 @@ export function library(coda, use) {
             return { items: lists.slice(offset, end), total: lists.length, hasMore: end < lists.length };
           }
         }
-        if (key === 'favorites') return db.page(playlist, { ...PLAYLISTS, IsFavorite: true }, limit, offset);
-        if (key !== 'views') return db.page(playlist, PLAYLISTS, limit, offset);
+        if (key === 'favorites') return db.shelf(playlist, { ...PLAYLISTS, IsFavorite: true }, limit, offset);
+        if (key !== 'views') return db.shelf(playlist, PLAYLISTS, limit, offset);
         const views = await db.views();
         const end = offset + limitOf(limit);
         return { items: views.slice(offset, end), total: views.length, hasMore: end < views.length };

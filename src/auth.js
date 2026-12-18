@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { embyHeaders, fingerprint, identifier, identify, label, query, request, scope, serverAddress, token } from './api.js';
+import { embyHeaders, fingerprint, identifier, identify, isApple, label, query, request, scope, serverAddress, token } from './api.js';
 import { nodeRule } from './transfer.js';
 
 const CONNECT = 'https://connect.emby.media/service';
+// WKWebView navigates to a real HTTPS URL. GitHub Raw's sandbox prevents
+// form events there. Pin this repo's inert text by commit and check it before
+// injecting the packaged script. The placeholder receives no form data.
+const APPLE_PAGE = 'https://cdn.jsdelivr.net/gh/FeoEarth/Codaplugin_emby@2280c92125674bd24a6a61813d00b25fa534d9c2/docs/apple-login.txt';
 
 function requireAccount(coda, ok) {
   if (!ok) throw coda.sources.error('auth-required', '账号或会话无效，请重新登录。');
@@ -54,6 +58,18 @@ async function exchange(coda, s) {
   return { uid, accessToken };
 }
 
+async function readUser(coda, s) {
+  const user = await request(coda, s.base + '/Users/' + s.uid, embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
+  requireAccount(coda, identifier(user.Id) === s.uid);
+  return user;
+}
+
+function updateAudioPolicy(s, user) {
+  const allowed = user.Policy?.EnableAudioPlaybackTranscoding;
+  if (allowed === false) s.audioTranscoding = 'denied';
+  if (allowed === true) delete s.audioTranscoding;
+}
+
 async function signIn(coda, action, choices) {
   const choice = action.mode === 'choose' && Number.isInteger(action.index) && choices[action.index];
   if (action.mode !== 'manual' && !choice) throw coda.sources.error('invalid-argument', '请选择服务器。');
@@ -74,8 +90,7 @@ async function signIn(coda, action, choices) {
     s.accessKey = choice.accessKey;
     s.deviceId = device(coda, s.base, 'connect:' + s.connectId);
     Object.assign(s, await exchange(coda, s));
-    user = await request(coda, s.base + '/Users/' + s.uid, embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
-    requireAccount(coda, identifier(user.Id) === s.uid);
+    user = await readUser(coda, s);
     s.name = label(user.Name) || 'Emby Connect';
   } else {
     const name = action.name.trim();
@@ -88,13 +103,12 @@ async function signIn(coda, action, choices) {
     s.accessToken = token(result.AccessToken);
     requireAccount(coda, s.uid && s.accessToken && (!result.ServerId || result.ServerId === s.serverId));
     s.name = label(user.Name) || name;
-    if (s.video === 'audio' && !user.Policy) {
-      user = await request(coda, s.base + '/Users/' + s.uid, embyHeaders(coda, s.deviceId, s.accessToken, s.uid));
-      requireAccount(coda, identifier(user.Id) === s.uid);
-    }
+    if (s.video === 'audio' && !user.Policy) user = await readUser(coda, s);
   }
   s.userid = scope(coda, s);
-  return { s, askVideo: s.video === 'audio' && user.Policy?.EnableAudioPlaybackTranscoding === false };
+  const denied = user.Policy?.EnableAudioPlaybackTranscoding === false;
+  if (isApple(coda)) updateAudioPolicy(s, user);
+  return { s, askVideo: s.video === 'audio' && denied };
 }
 
 function readAccount(coda, s) {
@@ -122,6 +136,7 @@ function loginError(error) {
 }
 
 export function accounts(coda) {
+  const apple = isApple(coda);
   let active;
   let attempt;
 
@@ -132,7 +147,12 @@ export function accounts(coda) {
   }
 
   function select(s, restore) {
-    active = { credentials: readAccount(coda, s), reconnect: restore };
+    active = { credentials: readAccount(coda, s), savedToken: s.accessToken, reconnect: restore };
+  }
+
+  function selected(s) {
+    return !!active && s?.userid === active.credentials.userid &&
+      (s.accessToken === active.savedToken || s.accessToken === active.credentials.accessToken);
   }
 
   async function current() {
@@ -146,7 +166,19 @@ export function accounts(coda) {
       if (!session.pending) session.pending = (async () => {
         await verifyServer(s);
         check(session);
-        if (s.connectId) {
+        let renew = !!s.connectId;
+        if (renew && apple) {
+          // A successful refresh is pushed back to restoreSession by Swift.
+          // Reuse a valid token so this cannot cause an exchange loop.
+          try {
+            updateAudioPolicy(s, await readUser(coda, s));
+            renew = false;
+          } catch (error) {
+            if (error.code !== 'auth-required') throw error;
+          }
+          check(session);
+        }
+        if (renew) {
           const renewed = await exchange(coda, s);
           check(session);
           s.accessToken = renewed.accessToken;
@@ -196,12 +228,16 @@ export function accounts(coda) {
     attempt = owner;
     const cancelled = () => { throw coda.sources.error('cancelled', '已取消登录。'); };
     const assertOpen = () => { if (attempt !== owner) cancelled(); };
-    // Android and Windows create an isolated empty document. Apple actually
-    // navigates, so use a pinned plain text resource with no remote application.
-    const url = 'https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/v' + coda.plugin.version + '/plugin.json';
+    const url = apple ? APPLE_PAGE :
+      'https://raw.githubusercontent.com/FeoEarth/Codaplugin_emby/v' + coda.plugin.version + '/plugin.json';
     let choices = [];
     try {
       const page = owner.page = await coda.ui.openPage({ url });
+      assertOpen();
+      if (apple && await page.evaluate(
+        'return window === window.top && location.href === expected && document.contentType === "text/plain" && document.body.textContent.trim() === marker',
+        { expected: url, marker: 'Coda Emby sign-in page v1' }) !== true)
+        throw coda.sources.error('page-lost', '登录页校验失败，已停止登录。请检查 jsDelivr 的连接。');
       assertOpen();
       await page.runScript('login.js');
       await page.show({ title: '连接 Emby' });
@@ -209,8 +245,8 @@ export function accounts(coda) {
       while (true) {
         assertOpen();
         const rows = choices.map(({ name, address }) => ({ name, address }));
-        const action = await page.evaluate('return window.embyLogin.next(rows, error, android)', {
-          rows, error, android: coda.device.platform === 'android'
+        const action = await page.evaluate('return window.embyLogin.next(rows, error, android, apple)', {
+          rows, error, android: coda.device.platform === 'android', apple
         });
         assertOpen();
         if (!action || action.mode === 'cancel') cancelled();
@@ -232,7 +268,9 @@ export function accounts(coda) {
           }
           if (await page.evaluate('return window.embyLogin.dismissed()')) cancelled();
           assertOpen();
-          select(s, false);
+          // Apple can save an account without switching. Only restoreSession
+          // activates it, including when this is the first sign-in.
+          if (!apple) select(s, false);
           return { credentials: s, profile: profile(s), nickname: profile(s).nickname };
         } catch (e) {
           if (e.code === 'cancelled' || e.code === 'page-lost') throw e;
@@ -281,11 +319,25 @@ export function accounts(coda) {
       return profile(readAccount(coda, credentials));
     },
     async validate(credentials) {
-      if (!active || (credentials && credentials.userid !== active.credentials.userid)) return 'invalid';
       try {
+        if (apple && credentials && !selected(credentials)) {
+          const other = readAccount(coda, credentials);
+          await verifyServer(other);
+          try {
+            await readUser(coda, other);
+          } catch (error) {
+            // An inactive Connect account may still be renewable. Never
+            // exchange its server key during a background validity check.
+            if (other.connectId && error.code === 'auth-required') return 'unknown';
+            throw error;
+          }
+          return 'valid';
+        }
+        if (!active || (credentials && credentials.userid !== active.credentials.userid)) return 'invalid';
         return await use(async (s, get) => {
           const user = await get('/Users/' + s.uid);
           requireAccount(coda, identifier(user.Id) === s.uid);
+          if (apple) updateAudioPolicy(s, user);
           return 'valid';
         });
       } catch (e) {
@@ -295,15 +347,22 @@ export function accounts(coda) {
     async logout() {
       const previous = active;
       active = null;
-      if (previous) await end(previous.credentials, false, previous.reconnect);
+      // On Apple this is also called for a local switch. The separate
+      // revoke operation receives the credentials the user wants to end.
+      if (!apple && previous) await end(previous.credentials, false, previous.reconnect);
     },
     async revoke(credentials) {
       const s = readAccount(coda, credentials);
       const previous = active;
-      const matches = previous?.credentials.userid === s.userid;
+      const matches = selected(s);
       await end(matches ? previous.credentials : s, true, !matches || previous.reconnect);
       if (matches && active === previous) active = null;
     }
+  };
+  if (apple) auth.refreshSession = async credentials => {
+    if (!selected(credentials) || !active.credentials.connectId) return {};
+    const s = await current();
+    return s.accessToken === credentials.accessToken ? {} : { credentials: { ...s } };
   };
   return { auth, use, dispose() { active = null; attempt = null; } };
 }

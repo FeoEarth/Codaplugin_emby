@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { identifier, itemId, query } from './api.js';
+import { identifier, isApple, itemId, query } from './api.js';
 import { fileRate, playbackNode, rateLabel, useWindows, windowBits } from './transfer.js';
 
 function tier(codec, stream, bitrate) {
@@ -12,8 +12,10 @@ function tier(codec, stream, bitrate) {
 const portable = ['aac', 'mp3', 'flac', 'opus', 'vorbis', 'alac'];
 const codecOf = stream => String(stream?.Codec || '').toLowerCase();
 const videoContainers = ['mp4', 'm4v', 'mov', 'mkv', 'webm', 'ts', 'mts', 'm2ts'];
+const appleContainers = ['mp4', 'm4v', 'mov'];
+const appleAudio = ['aac', 'alac', 'mp3'];
 
-function candidate(source, song, s, id, playSession) {
+function candidate(source, song, s, id, playSession, apple) {
   if (!identifier(source?.Id) || source.IsInfiniteStream || source.RequiresOpening ||
       source.RequiresClosing || source.ServerId && source.ServerId !== s.serverId ||
       source.ItemId != null && identifier(source.ItemId) !== id) return null;
@@ -25,10 +27,12 @@ function candidate(source, song, s, id, playSession) {
   const container = String(source.Container || '').toLowerCase().split(',')[0];
   const video = !!song.data?.video || streams.some(t => t.Type === 'Video' &&
     (!['mjpeg', 'png'].includes(t.Codec) || !['mp3', 'flac', 'm4a'].includes(container)));
-  // Direct streams contain all tracks. A default E-AC-3 track does not rule out
-  // AAC in the same file. The native player ultimately selects its own track.
-  const stream = video && !portable.includes(codecOf(preferred))
-    ? audio.find(t => portable.includes(codecOf(t))) || preferred : preferred;
+  // Coda on Apple probes the first embedded track. A later AAC track
+  // cannot be selected by a v1 AudioSource on a static video stream.
+  let stream = preferred;
+  if (video && apple) stream = audio[0] || preferred;
+  else if (video && !portable.includes(codecOf(preferred)))
+    stream = audio.find(t => portable.includes(codecOf(t))) || preferred;
   const codec = codecOf(stream) || container;
   const durationMs = Math.round(source.RunTimeTicks / 10000) || song.durationMs;
   if (!Number.isSafeInteger(durationMs) || durationMs <= 0) return null;
@@ -36,16 +40,27 @@ function candidate(source, song, s, id, playSession) {
   // A static video response still contains the video bytes. Media3 reads its
   // audio track and can seek using the original container's sample table.
   const original = !video && ['flac', 'mp3'].includes(container) && codec === container;
-  const compatible = video
-    ? s.video !== 'audio' && videoContainers.includes(container)
-    : ['m4a', 'mp4', 'ogg', 'opus', 'wav'].includes(container) &&
+  let compatible;
+  if (video) {
+    const playable = apple
+      ? appleContainers.includes(container) && (!codecOf(stream) || appleAudio.includes(codec))
+      : videoContainers.includes(container);
+    compatible = s.video !== 'audio' && playable;
+  } else {
+    compatible = ['m4a', 'mp4', 'ogg', 'opus', 'wav'].includes(container) &&
       ['aac', 'alac', 'mp3', 'flac', 'vorbis', 'opus', 'pcm_s16le', 'pcm_s24le'].includes(codec);
+    if (apple && container === 'aac' && codec === 'aac') compatible = true;
+  }
   const local = !source.IsRemote && (!source.Protocol || source.Protocol === 'File');
   // The storage protocol may describe Emby's upstream. Never open its Path.
   // Remote storage requires an explicit grant on the authenticated server.
   const url = video && compatible ? originalVideoUrl(s, id, source, playSession, container) : undefined;
   if ((original || compatible) && source.SupportsDirectStream !== false &&
       (local || (url && source.SupportsDirectStream === true))) {
+    if (apple) {
+      const best = !video || (codec === 'aac' && !(stream.Channels > 2));
+      return { ...base, stream, codec, url, direct: true, rank: original ? 0 : best ? 1 : 2 };
+    }
     // Some servers disable all transcoding. Let capable devices try Dolby,
     // DTS and other native formats, after exhausting more portable versions.
     const nativeOnly = video && (!portable.includes(codec) || ['ts', 'mts', 'm2ts'].includes(container));
@@ -53,7 +68,7 @@ function candidate(source, song, s, id, playSession) {
       return { ...base, stream, codec, url, direct: true,
         rank: original ? 0 : nativeOnly ? 3 : video && !portable.includes(codecOf(audio[0])) ? 2 : 1 };
   }
-  if (source.SupportsTranscoding === false) return null;
+  if (source.SupportsTranscoding === false || (apple && s.audioTranscoding === 'denied')) return null;
   return { ...base, stream: preferred, direct: false, rank: 4 };
 }
 
@@ -115,8 +130,8 @@ function lighterVersion(choice) {
   return true;
 }
 
-function versionOrder(a, b, android, duration) {
-  if (android && a.video && b.video) {
+function versionOrder(a, b, android, apple, duration) {
+  if ((android || apple) && a.video && b.video) {
     const match = Number(matchesDuration(duration, b.durationMs)) - Number(matchesDuration(duration, a.durationMs));
     if (match) return match;
   }
@@ -143,9 +158,15 @@ async function selectSource(coda, s, get, song, id) {
   if (!Array.isArray(info.MediaSources))
     throw coda.sources.error('invalid-response', 'Emby 没有返回媒体源列表。');
   const android = coda.device.platform === 'android';
+  const apple = isApple(coda);
   const playSession = identifier(info.PlaySessionId);
-  const choice = info.MediaSources.map(m => candidate(m, song, s, id, playSession)).filter(Boolean)
-    .sort((a, b) => versionOrder(a, b, android, song.durationMs))[0];
+  const choice = info.MediaSources.map(m => candidate(m, song, s, id, playSession, apple)).filter(Boolean)
+    .sort((a, b) => versionOrder(a, b, android, apple, song.durationMs))[0];
+  if (!choice && apple && song.data?.video && info.MediaSources.length &&
+      (s.audioTranscoding === 'denied' || info.MediaSources.every(m => m?.SupportsTranscoding === false)))
+    throw coda.sources.error('unsupported', s.video === 'audio'
+      ? '服务器不允许音频转码。请取消「听视频时只传音频」，并选择首条音轨为 AAC 的 MP4。'
+      : '未找到可直出的 Apple 兼容版本，服务器也不允许音频转码。请尝试首条音轨为 AAC 的 MP4。');
   if (!choice && s.video === 'audio' && song.data?.video && info.MediaSources.length &&
       info.MediaSources.every(m => m?.SupportsTranscoding === false))
     throw coda.sources.error('unsupported', '服务器不允许转码，请重新登录并取消「听视频时只传音频」。');

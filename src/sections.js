@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Android eagerly drains every detail page. Represent a library as independent
+// Apple and Android open whole playlists. Represent a library as independent
 // lists, and let Explore page through their cards. Real Emby playlists retain
 // their exact membership and order.
 export const SECTION_SIZE = 50;
@@ -37,7 +37,7 @@ function sectionCard(view, index, count) {
   };
 }
 
-export async function sectionCards(db, key, offset, limit) {
+export async function sectionCards(db, key, offset, limit, apple) {
   const view = (await db.views()).find(row => row.id === key);
   if (!view || !Number.isSafeInteger(offset) || offset < 0 || offset > MAX_INDEX)
     throw db.invalidSection();
@@ -45,11 +45,12 @@ export async function sectionCards(db, key, offset, limit) {
   if (total === 'series') return db.shows(view, offset, limit);
   if (total == null) {
     // A server that omits counts can still be browsed one block at a time.
-    const block = await db.block(view, offset);
-    const items = block.items.length ? [sectionCard(view, offset, block.items.length)] : [];
-    // ScriptDiscovery otherwise advances by the requested limit, even when
-    // we only had one card to return.
-    return { items, hasMore: block.hasMore, before: String(offset + items.length) };
+    // Swift ignores 'before' and advances by 'limit' even for a single
+    // card. Android follows the explicit cursor.
+    const index = apple ? Math.floor(offset / limit) : offset;
+    const block = await db.block(view, index);
+    const items = block.items.length ? [sectionCard(view, index, block.items.length)] : [];
+    return { items, hasMore: block.hasMore, before: String(index + items.length) };
   }
   const pages = Math.ceil(total / SECTION_SIZE);
   const items = [];

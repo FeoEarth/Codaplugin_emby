@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+export function isApple(coda) {
+  return ['ios', 'macos'].includes(coda.device.platform);
+}
+
 // Only addresses entered by the user or selected from their Connect list enter
 // this parser. A media response must never choose a server or change this base.
 export function serverAddress(input) {
@@ -14,7 +18,7 @@ export function serverAddress(input) {
         (u.port && !(Number(u.port) > 0 && Number(u.port) <= 65535))) return null;
     // Android's java.net.URI bridge retains explicitly specified default ports.
     if (u.port === (u.protocol === 'https:' ? '443' : '80')) u.port = '';
-    return u.origin + u.pathname.replace(/\/+$/, '');
+    return u.origin.toLowerCase() + u.pathname.replace(/\/+$/, '');
   } catch {
     return null;
   }

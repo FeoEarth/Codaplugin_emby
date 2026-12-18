@@ -46,7 +46,8 @@
     '<button id="eye" type="button" aria-label="显示或隐藏密码">显示</button></div></div>',
     '<label class="check" id="http" hidden><input id="allow" type="checkbox"><span>我信任此网络，允许通过 HTTP 明文传输凭证和媒体。</span></label>',
     '<label class="check" id="video"><input type="checkbox" id="audio"><span>听视频时只传音频',
-    '<p>默认直出可能传输完整视频。只传音频可省流量，但依赖服务器转码，可能无法播放或拖动。</p></span></label>',
+    '<p>默认直出可能传输完整视频。只传音频可省流量，但依赖服务器转码，可能无法播放或拖动。</p>',
+    '<p id="appleHint" hidden>iOS 和 macOS 优先选用首条音轨为 AAC 的 MP4。MKV 等格式需要服务器提供音频转码。</p></span></label>',
     '<div id="transport" hidden><label for="read">原片读取方式</label><select id="read" aria-describedby="readHint">',
     '<option value="auto">自动（参考码率和延迟）</option><option value="continuous">连续读取</option>',
     '<option value="ranges">分段读取</option></select>',
@@ -174,9 +175,10 @@
       el('policy').scrollIntoView({ block: 'nearest' });
       return waitForAction();
     },
-    next(rows, error, isAndroid) {
+    next(rows, error, isAndroid, isApple) {
       if (closed) return null;
       android = isAndroid === true;
+      el('appleHint').hidden = isApple !== true;
       form.hidden = false;
       el('policy').hidden = true;
       servers = rows;

@@ -1,6 +1,30 @@
 # Emby 验证记录
 
-本次只修改插件仓库。Android 以实际插件加载器、JS 运行时、网络策略和播放器实现为准。下表区分已运行的测试与静态核对。
+只修改插件仓库。原版 Coda、Android 与 Windows 的宿主代码均只读。以下分别记录执行过的测试、源码核对和仍需真机确认的范围。
+
+## 1.0.5 原版 Coda（iOS 和 macOS）
+
+### 宿主核对
+
+基线为 [Wow-CaiCai/Coda 的 1e8deb6](https://github.com/Wow-CaiCai/Coda/tree/1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c)，宿主版本 0.1.7。原版、Android 和 Windows 使用同一个插件包，按 `coda.device.platform` 识别平台。
+
+- [插件管理和运行时](https://github.com/Wow-CaiCai/Coda/tree/1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c/Sources/Coda/Core/Plugins)　核对插件源的 `plugins` 数组、压缩包 SHA-256、权限、域名、注册能力以及内置的 `PluginHostPreload.swift`。原版向插件传递 `ios` 或 `macos`，登录凭证只保留字符串字段。
+- [网页登录](https://github.com/Wow-CaiCai/Coda/blob/1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c/Sources/Coda/Features/Pages/Plugins/PluginWebPage.swift)　`openPage` 要求真实的 HTTPS 地址。按 GitHub Raw 实际响应的沙箱策略在 WebKit 复现了旧表单无法提交。原版改为通过 jsDelivr 加载本仓库提交 `2280c92` 的纯文本。插件在显示表单前检查顶层窗口、地址、文档类型与标记，表单逻辑来自包内 `login.js`。
+- [账号](https://github.com/Wow-CaiCai/Coda/tree/1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c/Sources/Coda/Core/Storage)　保存、启用和校验账号可以分开进行。插件在 `restoreSession` 时切换。校验其他账号会先核对服务器身份，不替换当前会话。关闭账号清空插件内的会话，显式 `revoke` 才向对应的服务器请求注销。Connect 激活时复用有效令牌，过期后通过 `refreshSession` 把更新结果交还宿主。
+- [浏览和取流](https://github.com/Wow-CaiCai/Coda/blob/1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c/Sources/Coda/Core/Plugins/ScriptPlatform%2BCapabilities.swift)　原版一次索取整张歌单，探索的游标始终增加 50。媒体库入口分组，真实歌单和专辑按 Emby 返回的顺序读取。歌单标为只读，插件未注册写操作。
+- [原生音频读取](https://github.com/Wow-CaiCai/Coda/tree/1e8deb626ff2b2d270bd967a2a9e1c8f674b8c4c/Sources/Coda/Core/Player/Streaming)　核对 `AudioPlaybackFormat`、`AudioFileType`、`RemoteAudioSource` 和 `RemoteMp4Restructure`。原版会探测第一条音轨，自行请求字节范围和处理 MP4 索引。插件选择首轨兼容的 MP4 系列版本，未使用 Android 的分段或节点直达功能。没有兼容版本时按权限请求服务器转码。
+
+### 运行结果
+
+| 测试 | 结果 |
+| --- | --- |
+| 发布包回归 | 77 项通过。新增 11 项覆盖账号隔离和切换、Connect 续期、首轨和码率选择、转码限制、无总数翻页、服务器每页上限、20 万项库首组读取及真实歌单保序 |
+| WebKit 26.5 和 JavaScriptCore | [Apple 测试](test/apple.js) 从只读源码提取原版预加载脚本，加载打包后的插件，使用模拟原生接口及 Emby 响应。iOS 和 macOS 每种配置通过 4 次登录流程及 24 次模拟 API 调用。包括错误页面拦截、关闭、普通账号、Connect 选服、搜索、FLAC 和 MP4 取流、退出与撤销 |
+| 线上占位页 | 用 WebKit 另行访问固定的 jsDelivr 链接，收到 HTTP 200 与 `text/plain`，注入随包脚本后能用虚构信息提交。全程仅一次占位页请求，没有向外发送表单内容 |
+| 进度跳转 | [回环测试](test/sustained.js) 为两种 Apple 配置各生成 MP3、FLAC、H.264 + AAC MP4 三个直出链接。FFmpeg 通过每个链接请求非零字节偏移，6 次均收到 206 并在第 87 秒解出非静音音频 |
+| Android 回归 | Android 仓库中的 QuickJS 和 `coda-host.js` 完成 16 次调用。Chromium 配合 `coda-page.js` 的三种尺寸通过。分段读取合成 MP4 的 72 次请求完整解出约 100 秒音频 |
+
+测试环境为 Linux。WebKit 和 JavaScriptCore 测试未运行 Swift 原生桥、实际 WKWebView、系统凭证存储或 Apple 音频解码器。尚需在 iPhone 和 Mac 上确认安装授权、系统网络权限、锁屏续播、实际原生解码与拖动。Connect 使用模拟响应。直出和转码的可用性取决于账号授权、文件音轨、服务器的范围响应和设备解码能力，不能由回环测试推断公网播放是否流畅。
 
 ## 1.0.4 原片读取与重复请求
 
@@ -139,14 +163,14 @@ Android API 36 x86_64 模拟器运行 [Probe.kt](test/Probe.kt)，直接编入�
 | 只读基线 | 核对内容 |
 | --- | --- |
 | Android 当前实现 `29573e8`，插件宿主 0.1.8 | `ScriptAccounts`、`PluginLoginPage`、`ScriptDomain`、`ScriptDiscovery`、`ScriptCollectionTracks`、`PluginNetworkPolicy`、`PluginAudio`、`PluginMedia`、`OfficialAudio` 和播放缓存。另核对[公开 Android 版](https://github.com/FeoEarth/CodaAndroid/tree/ab8bfc0)的运行时和关键适配器 |
-| [原版 Coda](https://github.com/Wow-CaiCai/Coda/tree/1e8deb6) 0.1.7 | SDK、`PluginWebPage.swift`、`ScriptPlatform.swift`、`ScriptAudioSource.swift` 的登录、对象和播放约定 |
+| [原版 Coda](https://github.com/Wow-CaiCai/Coda/tree/1e8deb6) 0.1.7 | 插件安装、WebKit 登录、账号、浏览、播放源与原生读取实现，详见 1.0.5 记录 |
 | Windows `73c85ea`，插件宿主 0.1.7 | `WebWindow.kt`、`WebPolicy.kt`、`Accounts.kt`、`Streams.kt` 的网页登录、凭证和播放解析 |
 
-- **登录与网络**　Android 需要 `android.interactiveLogin`、网页及网络授权，并要求 WebView 支持独立配置、Cookie 信息和网页消息监听。Android 和 Windows 可在隔离文档运行随包表单。原版可能实际加载固定版本的 `plugin.json`，需能访问 GitHub Raw。通配域名不解除 IP、局域网或明文限制。
+- **登录与网络**　Android 需要 `android.interactiveLogin`、网页及网络授权，并要求 WebView 支持独立配置、Cookie 信息和网页消息监听。Android 和 Windows 可在隔离文档运行随包表单。原版登录需能访问 `cdn.jsdelivr.net`。通配域名不解除 IP、局域网或明文限制。
 - **会话与缓存**　以规范化 API 根地址、服务器 ID、本地用户 ID 的 SHA-256 前 128 位标记账号与媒体 ID。同一账号换反代地址也会隔离。Android 按插件激活会话保留短期播放解析结果，持久媒体缓存由宿主绑定曲目标识与账号版本。插件没有额外磁盘缓存，无法主动清除宿主的历史记录或缓存文件。
 - **播放**　当前原生播放接口没有自定义 HTTP 请求头通道。API 请求走认证头，只有播放 URL 带用户令牌。封面不附令牌，受认证或主机策略限制时可能不显示。直出视频使用原容器，实际可用性取决于设备的提取器和音轨解码器。
 - **进度**　v1 没有让插件接管拖动的回调。Android 对导入流会核实实际时长，转码测试返回的流缺少可用长度与字节定位，可能在播放前被拒绝。直出时请让反代保留范围响应。插件不虚构长度、时长或范围支持。
-- **未验证**　Connect 登录、列表、服务器身份核对、交换、重连和撤销用协议模拟覆盖。未使用真实云账号。未运行完整的 Android、Windows 或 Apple 客户端。原版和 Windows 只做了代码核对。
+- **未验证**　Connect 登录、列表、服务器身份核对、交换、重连和撤销用协议模拟覆盖。未使用真实云账号。未运行完整的 Android、Windows 或 Apple 客户端。Windows 只做了代码核对。
 
 协议依据包括 Emby 的[用户认证](https://github.com/MediaBrowser/Emby.SDK/blob/45e7301/Documentation/doc/restapi/User-Authentication.html)、[Emby Connect](https://github.com/MediaBrowser/Emby.SDK/blob/45e7301/Documentation/doc/restapi/Emby-Connect.html)、[音频流](https://github.com/MediaBrowser/Emby.SDK/blob/45e7301/Documentation/doc/restapi/Audio-Streaming.html)以及 Emby Web 的 Connect 表单请求格式。
 
@@ -161,6 +185,12 @@ npm test
 # 装有 FFmpeg、libx264 时可运行持续读取和跳转测试
 npm run test:stream
 sha256sum -c SHA256SUMS
+```
+
+Apple 测试需要 Playwright 的 WebKit 运行环境和只读的原版 Coda 源码。测试从本机读取原版预加载脚本，在独立页面拦截并模拟占位页和 API，无需账号。缺少 WebKit 时可以先运行 `npx playwright-core install webkit`。
+
+```sh
+CODA_APPLE=../Coda npm run test:apple
 ```
 
 以下两项在 Linux 运行，需 GCC、系统 Chromium 和只读 Android 源码。可用 `CHROMIUM` 指定浏览器路径。

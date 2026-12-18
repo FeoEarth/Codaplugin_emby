@@ -2,7 +2,7 @@
   "coda": 1,
   "id": "emby",
   "name": "Emby",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "FeoEarth",
   "description": "用服务器账号或 Emby Connect 听音乐和视频。支持搜索、专辑、歌手、只读歌单和收藏。",
   "host": ">=0.1.7",
